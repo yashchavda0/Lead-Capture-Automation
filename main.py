@@ -1,0 +1,654 @@
+"""IndiaMART BuyLead auto-capture bot.
+
+  python main.py --recon     open Chrome, log in by hand, save page snapshots
+  python main.py --snapshot  open BuyLead page with saved login, save one snapshot, close
+  python main.py --dry-run   watch and evaluate leads, never buy
+  python main.py --recheck   re-run current rules.yaml on every lead seen today
+  python main.py --buy-one   pick one lead on screen and really buy it (test the purchase flow)
+  python main.py             run; buys only when "Test mode" is off in the settings page
+                             (dry_run: false in config/settings.yaml)
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import random
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import yaml
+from playwright.sync_api import sync_playwright
+
+from bot import browser, guard
+from bot.capture import capture
+from bot.parser import LeadFeed, scan_cards
+from bot import rules as rules_mod
+from bot.store import Store
+
+ROOT = Path(__file__).resolve().parent
+log = logging.getLogger("bot")
+
+
+def load_yaml(name: str) -> dict:
+    with open(ROOT / "config" / name, encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def setup_logging(settings: dict) -> None:
+    logs = ROOT / settings.get("paths", {}).get("logs", "logs")
+    logs.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
+    fh = logging.FileHandler(logs / f"bot_{datetime.now():%Y%m%d}.log", encoding="utf-8")
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[fh, sh])
+
+
+def describe(ld) -> str:
+    """One line with every parsed field, for snapshots and the log."""
+    return (f"--- id={ld.lead_id} json={ld.from_json} | {ld.title} | {ld.category} | "
+            f"{ld.city}, {ld.state}, {ld.country} | age={ld.age_minutes} min | "
+            f"qty={ld.quantity} {ld.unit} | value={ld.order_value} | mob={ld.mobile_verified} "
+            f"email={ld.email_verified} gst={ld.gst} wa={ld.whatsapp} | biz={ld.business_type} | "
+            f"member={ld.member_since} | retail={ld.retail_hint} catalog={ld.catalog_hint}")
+
+
+def save_snapshot(page, out: Path, tag: str) -> int:
+    stamp = f"{datetime.now():%Y%m%d_%H%M%S}_{tag}"
+    # The page may still be loading or redirecting: wait and retry.
+    html = None
+    for _ in range(5):
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+            html = page.content()
+            break
+        except Exception as e:
+            print(f"page still changing ({str(e).splitlines()[0][:80]}); retrying...")
+            page.wait_for_timeout(2000)
+    if html is None:
+        print("could not read page; try again once it finishes loading")
+        return 0
+    (out / f"{stamp}.html").write_text(html, encoding="utf-8")
+    page.screenshot(path=str(out / f"{stamp}.png"), full_page=True)
+    leads = scan_cards(page)
+    with open(out / f"{stamp}_cards.txt", "w", encoding="utf-8") as f:
+        f.write(f"URL: {page.url}\nCards found: {len(leads)}\n\n")
+        for ld in leads:
+            f.write(describe(ld) + "\n")
+            f.write(ld.text + "\n\n")
+    print(f"saved {stamp}: {len(leads)} cards, URL {page.url}")
+    return len(leads)
+
+
+def recon(settings: dict) -> None:
+    out = ROOT / settings.get("paths", {}).get("recon", "recon")
+    out.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        ctx, page = browser.launch(pw, settings, ROOT)
+        browser.open_buyleads(page, settings)
+        print("\nLog in if asked, then open the BuyLead listing in the Chrome window.")
+        print("Press Enter to save a snapshot (do it on the listing, and again with the")
+        print("'Contact Buyer Now' popup open if you buy one by hand). Type q + Enter to quit.\n")
+        n = 0
+        while input("snapshot> ").strip().lower() != "q":
+            n += 1
+            save_snapshot(ctx.pages[-1], out, str(n))
+        ctx.close()
+
+
+def snapshot(settings: dict) -> None:
+    """Hands-free: open the BuyLead URL with the saved login, save one snapshot, close."""
+    out = ROOT / settings.get("paths", {}).get("recon", "recon")
+    out.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        ctx, page = browser.launch(pw, settings, ROOT)
+        browser.open_buyleads(page, settings)
+        page.wait_for_timeout(8000)  # let the lead list render
+        save_snapshot(page, out, "auto")
+        ctx.close()
+
+
+TIER_TAG = {"match": "MATCH ", "flex": "FLEX  ", "backup": "HOLD  ", "reject": "reject"}
+
+
+def slow_day_active(now: datetime, bought_today: int, cap: int, last_buy: datetime | None,
+                    work_start: datetime, hours: float) -> bool:
+    """True when credits are left and nothing was bought for `hours`, counted from
+    the later of the last buy and today's working-hours start."""
+    if bought_today >= cap:
+        return False
+    since = max(last_buy, work_start) if last_buy else work_start
+    return (now - since).total_seconds() >= hours * 3600
+
+
+def work_start_today(settings: dict, now: datetime) -> datetime:
+    start = (settings.get("active_hours") or {}).get("start", "00:00")
+    hh, mm = (int(x) for x in str(start).split(":")[:2])
+    return now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+
+
+def next_retry(retry: dict, lead_id: str, max_tries: int = 3) -> tuple[int, bool]:
+    """Count one more failed click for a lead. Returns (tries so far, give up now)."""
+    retry[lead_id] = retry.get(lead_id, 0) + 1
+    return retry[lead_id], retry[lead_id] >= max_tries
+
+
+def pick_backup(leads: list, held_ids: set, rules: dict):
+    """Strongest held (BACKUP) lead that is on screen now and still qualifies
+    under the current rules (its age is read again from the page). None if none."""
+    best = None
+    for ld in leads:
+        if ld.lead_id not in held_ids:
+            continue
+        d = rules_mod.evaluate(ld, rules)
+        if d.tier == "backup" and (best is None or d.strength > best[1].strength):
+            best = (ld, d)
+    return best
+
+
+def code_stamp() -> float:
+    """Latest change time of the bot's own program files (main.py, bot/*.py)."""
+    files = [ROOT / "main.py", *(ROOT / "bot").glob("*.py")]
+    return max((f.stat().st_mtime for f in files if f.exists()), default=0.0)
+
+
+# Program files' change time when this bot started (set in run()). None = not running.
+STARTED_CODE_STAMP: float | None = None
+
+
+def code_updated_since_start() -> bool:
+    return STARTED_CODE_STAMP is not None and code_stamp() > STARTED_CODE_STAMP
+
+
+RESTART_HINT = "Restart the bot: press Ctrl+C, then run python main.py again."
+
+
+class RulesFile:
+    """config/rules.yaml, re-read whenever it is saved. Bad edits keep the old rules."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.mtime = path.stat().st_mtime
+        rules, errors = rules_mod.load(path)
+        if errors:
+            raise SystemExit("config/rules.yaml has problems:\n  - " + "\n  - ".join(errors))
+        self.rules = rules
+
+    def reload_if_changed(self) -> None:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return  # file being saved right now
+        if mtime == self.mtime:
+            return
+        self.mtime = mtime
+        rules, errors = rules_mod.load(self.path)
+        if errors:
+            if code_updated_since_start():
+                # Not a typing mistake: the file uses settings this older running bot does not know.
+                log.error("rules.yaml uses settings this running bot does not know yet (it started before the "
+                          "program was updated). The old rules stay active. %s", RESTART_HINT)
+                guard.alert("restart the bot to use the updated program")
+                return
+            log.error("rules.yaml NOT reloaded, old rules stay active. Problems: %s", "; ".join(errors))
+            guard.alert("rules.yaml has a mistake")
+            return
+        self.rules = rules
+        log.info("Rules reloaded from rules.yaml.")
+
+
+def recheck() -> None:
+    """Re-run the current rules on every lead seen today and print the result."""
+    from bot.parser import Lead
+    rules, errors = rules_mod.load(ROOT / "config" / "rules.yaml")
+    if errors:
+        print("config/rules.yaml has problems:\n  - " + "\n  - ".join(errors))
+        return
+    settings = load_yaml("settings.yaml")
+    store = Store(ROOT / settings.get("paths", {}).get("db", "data/leads.db"))
+    rows = store.leads_seen_since(datetime.now().date().isoformat())
+    if not rows:
+        print("No leads saved today yet. Run the bot (python main.py --dry-run) first.")
+        return
+    fields = set(Lead.__dataclass_fields__)
+    tiers = {"match": 0, "flex": 0, "backup": 0, "reject": 0}
+    for row in rows:
+        lead = Lead(**{k: v for k, v in row.items() if k in fields})
+        d = rules_mod.evaluate(lead, rules)
+        tiers[d.tier] += 1
+        age = f"{lead.age_minutes:.0f}m" if lead.age_minutes is not None else "?"
+        print(f"{row['first_seen'][11:16]} {TIER_TAG[d.tier]} {lead.title[:45]:45} | "
+              f"{lead.city}, {lead.state} | age {age} when seen | strength {d.strength:g} | {'; '.join(d.reasons)}")
+    print(f"\nOf {len(rows)} leads seen today: {tiers['match']} match, {tiers['flex']} flexible match, "
+          f"{tiers['backup']} held for a slow day, {tiers['reject']} rejected (current rules).")
+
+
+class SettingsFile:
+    """config/settings.yaml, re-read when saved. Updates the same dict in place,
+    so the pacer and browser helpers see new values at once."""
+
+    def __init__(self, path: Path, settings: dict):
+        self.path, self.settings = path, settings
+        self.mtime = path.stat().st_mtime
+
+    def reload_if_changed(self) -> None:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return
+        if mtime == self.mtime:
+            return
+        self.mtime = mtime
+        try:
+            new = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            assert isinstance(new, dict)
+        except Exception as e:
+            log.error("settings.yaml NOT reloaded, old settings stay active: %s", str(e).splitlines()[0])
+            return
+        self.settings.clear()
+        self.settings.update(new)
+        log.info("Settings reloaded from settings.yaml (dry_run=%s).", new.get("dry_run", True))
+
+
+def mode_message(dry_run: bool, forced: bool, cap: int) -> str:
+    """Plain words for the current mode, for the start of the log and mode changes."""
+    if forced:
+        return "TEST MODE (--dry-run flag): leads are judged but never bought. Run without --dry-run to buy."
+    if dry_run:
+        return ('TEST MODE: leads are judged but never bought. To buy, turn off "Test mode" in the settings '
+                "page (Bot settings) or set dry_run: false in config/settings.yaml.")
+    return f"LIVE: buys up to {cap} leads a day."
+
+
+def buy_order(item: tuple) -> tuple:
+    """Order to buy matched leads in: brand-new ones (5 min or less) first, as other
+    sellers race for them; then the higher score."""
+    score, lead = item[0], item[1]
+    fresh = lead.age_minutes is not None and lead.age_minutes <= 5
+    return (0 if fresh else 1, -score)
+
+
+def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: float | None = None,
+        any_time: bool = False) -> None:
+    global STARTED_CODE_STAMP
+    STARTED_CODE_STAMP = code_stamp()
+    told_code_update = False
+    retry: dict[str, int] = {}  # lead id -> failed clicks (no credit spent)
+    store = Store(ROOT / settings.get("paths", {}).get("db", "data/leads.db"))
+    pacer = guard.Pacer(settings)
+    settings_file = SettingsFile(ROOT / "config" / "settings.yaml", settings)
+    cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
+    stop_at = time.time() + minutes * 60 if minutes else None
+    log.info("Starting. dry_run=%s daily_cap=%s%s", force_dry_run or settings.get("dry_run", True), cap,
+             f" for {minutes} min" if minutes else "")
+    mode_now = force_dry_run or bool(settings.get("dry_run", True))
+    log.info(mode_message(mode_now, force_dry_run, cap))
+
+    with sync_playwright() as pw:
+        ctx, page = browser.launch(pw, settings, ROOT)
+        feed = LeadFeed(page)  # collects IndiaMART's lead JSON from every page load
+        first_pass = True
+        checks = new_total = soft = hard = zero_streak = error_streak = 0
+        next_status = time.time() + 300
+        try:
+            # A False result is fine: the loop re-opens the list when it is not on it.
+            browser.open_buyleads(page, settings)
+            while True:
+                try:
+                    if stop_at and time.time() >= stop_at:
+                        log.info("Time limit reached. checks=%d new leads=%d soft refresh=%d hard reload=%d",
+                                 checks, new_total, soft, hard)
+                        return
+                    if time.time() >= next_status:
+                        log.info("Status: checks=%d new leads=%d soft=%d hard=%d bought today=%d",
+                                 checks, new_total, soft, hard, store.captures_today())
+                        next_status = time.time() + 300
+                        if not told_code_update and code_updated_since_start():
+                            told_code_update = True
+                            log.warning("The bot program was updated at %s, after this bot started. "
+                                        "To use the update: %s",
+                                        datetime.fromtimestamp(code_stamp()).strftime("%H:%M"), RESTART_HINT)
+                            guard.alert("bot program updated; restart to use it")
+                    settings_file.reload_if_changed()
+                    rules_file.reload_if_changed()
+                    cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
+                    dry_run = force_dry_run or bool(settings.get("dry_run", True))
+                    if dry_run != mode_now:
+                        mode_now = dry_run
+                        log.info("Now " + mode_message(dry_run, force_dry_run, cap))
+                    slow_secs = (settings.get("backoff") or {}).get("slow_page_seconds", 8)
+
+                    if not any_time and not guard.in_active_hours(settings):
+                        log.info("Outside active hours; sleeping 5 min.")
+                        time.sleep(300)
+                        continue
+
+                    t0 = time.time()
+                    state, why = guard.page_state(page)
+                    if state == "blocked":
+                        guard.wait_for_human(page, why)
+                        browser.open_buyleads(page, settings)
+                        pacer.start_backoff("recovered from block")
+                        continue
+                    if state == "warning":
+                        pacer.start_backoff(why)
+                    if not browser.on_listing(page, settings):
+                        # e.g. someone clicked "Expired leads" or a lead link in the window
+                        log.warning("Not on the BuyLead list (URL %s); going back.", page.url)
+                        pacer.wait_between_checks()  # never loop fast if IndiaMART keeps redirecting
+                        browser.open_buyleads(page, settings)
+                        continue
+
+                    try:
+                        leads = feed.scan(page)
+                    except Exception as e:
+                        log.warning("Scan failed: %s", e)
+                        pacer.start_backoff("scan failed")
+                        pacer.wait_between_checks()
+                        browser.hard_reload(page, settings)
+                        continue
+
+                    error_streak = 0
+                    known_ids = {ld.lead_id for ld in leads} | browser.lead_ids_on_page(page)
+                    buy_secs = 0.0  # time spent buying is not "slow page"
+                    if leads and first_pass:
+                        log.info("Found %d lead cards (%d with IndiaMART buyer data).",
+                                 len(leads), sum(ld.from_json for ld in leads))
+                        first_pass = False
+                    no_id = sum(not ld.lead_id.isdigit() for ld in leads)
+                    if leads and no_id == len(leads) and checks % 20 == 0:
+                        log.warning("Cards have no IndiaMART lead id; nothing will be bought. "
+                                    "Run --snapshot and check bot/selectors.py.")
+                    if not leads:
+                        zero_streak += 1
+                        if zero_streak in (3, 10) or zero_streak % 30 == 0:
+                            log.warning("No lead cards for %d checks. URL: %s. Reloading.", zero_streak, page.url)
+                            browser.hard_reload(page, settings)
+                            hard += 1
+                    else:
+                        zero_streak = 0
+
+                    checks += 1
+                    matches = []
+                    for lead in leads:
+                        if not lead.lead_id.isdigit():
+                            # No IndiaMART id (list half-drawn or layout changed). Never act on
+                            # it: the same lead would come back later with its real id.
+                            continue
+                        if store.is_seen(lead.lead_id):
+                            continue
+                        store.mark_seen(lead)
+                        new_total += 1
+                        d = rules_mod.evaluate(lead, rules_file.rules)
+                        store.record_decision(lead, d)
+                        age = f"{lead.age_minutes:.0f}m" if lead.age_minutes is not None else "?"
+                        log.info("%s %-45.45s | %s, %s | %s | %s | strength %g | %s", TIER_TAG[d.tier],
+                                 lead.title, lead.city, lead.state, age,
+                                 "verified-data" if lead.from_json else "card-only", d.strength,
+                                 "; ".join(d.reasons))
+                        if d.match:
+                            matches.append((d.score, lead, d.tier))
+
+                    # Leads whose "Contact Buyer Now" could not be clicked: try again while
+                    # they are on screen and still qualify (no credit was spent).
+                    for lead in leads:
+                        if lead.lead_id in retry and store.is_seen(lead.lead_id):
+                            d = rules_mod.evaluate(lead, rules_file.rules)
+                            if d.match:
+                                matches.append((d.score, lead, d.tier))
+
+                    # Slow day: credits left and nothing bought for a while. Buy the
+                    # strongest held lead still on screen (only if nothing better came now).
+                    fx = rules_file.rules.get("flexible") or {}
+                    if fx.get("enabled") and not matches:
+                        now = datetime.now()
+                        if slow_day_active(now, store.captures_today(), cap,
+                                           store.last_capture_at(include_dry_run=dry_run),
+                                           work_start_today(settings, now), fx.get("slow_day_no_buy_hours", 3)):
+                            held = store.held_leads_today()
+                            if held and (pick := pick_backup(leads, held, rules_file.rules)):
+                                lead, d = pick
+                                log.info("SLOW DAY: buying backup lead %s (strength %g)", lead.title, d.strength)
+                                matches.append((d.score, lead, "backup"))
+
+                    for _, lead, tier in sorted(matches, key=buy_order):
+                        if store.already_attempted(lead.lead_id):
+                            continue
+                        if store.similar_attempted(lead):
+                            log.info("Skip '%s' (%s): same title and city already tried in last 24 h",
+                                     lead.title, lead.city)
+                            store.record_capture(lead, "skipped_duplicate", "same title+city tried recently")
+                            continue
+                        if store.captures_today() >= cap:
+                            log.info("Daily cap %d reached; not buying '%s'", cap, lead.title)
+                            store.record_capture(lead, "skipped_cap", f"daily limit {cap} reached", tier)
+                            continue
+                        if dry_run:
+                            store.record_capture(lead, "dry_run", "would buy", tier)
+                            log.info("DRY-RUN would buy (%s): %s", tier, lead.title)
+                            continue
+                        t_buy = time.time()
+                        status, detail = capture(page, lead)
+                        buy_secs += time.time() - t_buy
+                        if status == "not_clicked":
+                            tries, give_up = next_retry(retry, lead.lead_id)
+                            if give_up:
+                                retry.pop(lead.lead_id, None)
+                                store.record_capture(lead, "not_clicked", f"{detail} ({tries} tries)", tier)
+                                log.warning('Gave up on "%s" after %d tries: %s. No credit was spent.',
+                                            lead.title, tries, detail)
+                                guard.alert("could not click Contact Buyer Now; see recon/click_failed_*.png")
+                            else:
+                                log.warning('Could not click "Contact Buyer Now" for %s (%s); will try again '
+                                            "(try %d of 3). No credit was spent.", lead.title, detail, tries)
+                            break  # the page may be in a strange state; rescan first
+                        retry.pop(lead.lead_id, None)
+                        store.record_capture(lead, status, detail, tier)
+                        log.info("Capture result %s: %s (%s)", status.upper(), lead.title, detail)
+                        if status == "no_credit":
+                            guard.alert("No BuyLead credits left. Stopping.")
+                            return
+                        # Page may have changed after a purchase; rescan next round.
+                        break
+
+                    check_secs = time.time() - t0 - buy_secs
+                    if check_secs > slow_secs:
+                        pacer.start_backoff(f"slow check ({check_secs:.1f}s)")
+
+                    # Wait, but keep reading the open list: IndiaMART adds new leads to it
+                    # by itself, so a new lead is seen within about 1 s, also during a break.
+                    if pacer.wait_between_checks(watch=lambda s: browser.watch_for_new(page, known_ids, s)):
+                        log.info("New lead seen live (%s)",
+                                 "during break" if pacer.in_break() else "between checks")
+                        continue  # check it now; the list is already new, no refresh needed
+                    if pacer.reload_due():
+                        browser.hard_reload(page, settings)
+                        hard += 1
+                    elif browser.soft_refresh(page):
+                        soft += 1
+                    # else: no refresh control; the page's own live updates are used.
+                    if random.random() < 0.15:
+                        browser.idle_motion(page)
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:
+                    if browser.is_closed_error(e):
+                        log.info("Chrome window closed; stopping.")
+                        return
+                    error_streak += 1
+                    log.warning("Check failed (%d in a row): %s", error_streak,
+                                (str(e).splitlines() or [type(e).__name__])[0][:200])
+                    pacer.start_backoff("page error")
+                    if error_streak % 5 == 0:
+                        guard.alert(f"{error_streak} checks failed in a row. Look at the Chrome window.")
+                        time.sleep(random.uniform(120, 300))
+                    else:
+                        pacer.wait_between_checks()
+        except KeyboardInterrupt:
+            log.info("Stopped by user.")
+        except Exception as e:
+            if not browser.is_closed_error(e):
+                raise
+            log.info("Chrome window closed; stopping.")
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass  # already closed by hand
+
+
+# ---------------------------------------------------------------- --buy-one
+def lead_line(n: int, ld, decision) -> str:
+    """One numbered console line for the --buy-one list."""
+    age = f"{ld.age_minutes:.0f}m" if ld.age_minutes is not None else "?"
+    qty = f"{ld.quantity:g} {ld.unit or ''}".strip() if ld.quantity is not None else "-"
+    value = f"Rs {ld.order_value:,.0f}" if ld.order_value is not None else "-"
+    verdict = TIER_TAG.get(decision.tier, "reject")
+    why = "" if decision.tier == "match" else " | " + "; ".join(decision.reasons)
+    return (f"{n:>2}  {verdict}  {ld.title[:40]:40} | {ld.city}, {ld.state} | {age} | {qty} | {value}"
+            f" | {'GST' if ld.gst else 'no GST'}{why}")
+
+
+def pick_lead(leads: list, answer: str):
+    """The lead for a typed list number ("3"), or None for anything else."""
+    answer = answer.strip()
+    if not answer.isdigit():
+        return None
+    n = int(answer)
+    return leads[n - 1] if 1 <= n <= len(leads) else None
+
+
+def confirmed(answer: str) -> bool:
+    """Only the exact word BUY (capitals) spends a credit."""
+    return answer.strip() == "BUY"
+
+
+def save_step(page, out: Path, stamp: str, counter: list, step: str) -> None:
+    """Save HTML and a screenshot of one purchase step."""
+    counter[0] += 1
+    name = f"buy_{stamp}_{counter[0]}_{step}"
+    try:
+        (out / f"{name}.html").write_text(page.content(), encoding="utf-8")
+    except Exception as e:
+        print(f"  (could not save HTML for {step}: {str(e).splitlines()[0][:80]})")
+    try:
+        page.screenshot(path=str(out / f"{name}.png"), full_page=True)
+    except Exception as e:
+        print(f"  (could not save screenshot for {step}: {str(e).splitlines()[0][:80]})")
+    print(f"  saved {name}")
+
+
+def buy_one(settings: dict) -> None:
+    """Show the leads on screen, let the user pick one and confirm, then really buy it
+    with the bot's own purchase code, saving the page at every step."""
+    rules_file = RulesFile(ROOT / "config" / "rules.yaml")
+    store = Store(ROOT / settings.get("paths", {}).get("db", "data/leads.db"))
+    out = ROOT / settings.get("paths", {}).get("recon", "recon")
+    out.mkdir(parents=True, exist_ok=True)
+    cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
+
+    with sync_playwright() as pw:
+        try:
+            ctx, page = browser.launch(pw, settings, ROOT)
+        except Exception as e:
+            print("\nCould not open Chrome with the bot's profile. If the bot is running, stop it first "
+                  "(only one program can use the profile).\n" + str(e).splitlines()[0])
+            return
+        try:
+            feed = LeadFeed(page)
+            browser.open_buyleads(page, settings)
+            while True:
+                leads = [ld for ld in feed.scan(page) if ld.lead_id.isdigit()]
+                decisions = [rules_mod.evaluate(ld, rules_file.rules) for ld in leads]
+                print(f"\nLeads on screen ({len(leads)}), judged by the current rules:\n")
+                for n, (ld, d) in enumerate(zip(leads, decisions), 1):
+                    print(lead_line(n, ld, d))
+                answer = input("\nNumber of the lead to BUY, r = refresh list, q = quit: ").strip().lower()
+                if answer == "q":
+                    print("Quit. Nothing bought.")
+                    return
+                if answer == "r" or not answer:
+                    browser.hard_reload(page, settings)
+                    continue
+                lead = pick_lead(leads, answer)
+                if lead is None:
+                    print("Not a number from the list.")
+                    continue
+                d = decisions[leads.index(lead)]
+                print("\n" + describe(lead))
+                print(f"Current rules: {TIER_TAG[d.tier].strip()} (strength {d.strength:g}) | " + "; ".join(d.reasons))
+                if store.already_attempted(lead.lead_id):
+                    print("Note: the bot already tried this lead before.")
+                used = store.captures_today()
+                if used >= cap:
+                    print(f"Note: today's limit is reached ({used} of {cap}). This buy goes over it.")
+                if not confirmed(input("This spends 1 BuyLead credit. Type BUY (capitals) to buy, "
+                                       "anything else to cancel: ")):
+                    print("Cancelled. Nothing bought.")
+                    continue
+                # The list may have changed while you were typing: find the card again by its id.
+                fresh = {ld.lead_id: ld for ld in feed.scan(page)}
+                if lead.lead_id not in fresh:
+                    print("That lead is no longer on screen. Nothing bought; pick again.")
+                    continue
+                lead = fresh[lead.lead_id]
+                break
+
+            if not store.is_seen(lead.lead_id):
+                store.mark_seen(lead)
+            store.record_decision(lead, d)
+            stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+            counter = [0]
+            log.info("BUY-ONE: buying %s (id %s) by hand choice", lead.title, lead.lead_id)
+            status, detail = capture(page, lead,
+                                     snap=lambda step, pg: save_step(pg, out, stamp, counter, step))
+            store.record_capture(lead, status, detail, "by hand")
+            log.info("BUY-ONE result %s: %s (%s)", status.upper(), lead.title, detail)
+            print(f"\nResult: {status.upper()}  {detail}")
+            print(f"Snapshots: {out}\\buy_{stamp}_*")
+            print("Check IndiaMART Lead Manager in the Chrome window.")
+            input("Press Enter to close Chrome... ")
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--recon", action="store_true", help="save page snapshots to map selectors")
+    ap.add_argument("--snapshot", action="store_true", help="open BuyLead page, save one snapshot, close")
+    ap.add_argument("--dry-run", action="store_true", help="never buy, only log decisions")
+    ap.add_argument("--minutes", type=float, help="stop after this many minutes (testing)")
+    ap.add_argument("--recheck", action="store_true", help="re-run current rules on leads seen today")
+    ap.add_argument("--any-time", action="store_true", help="ignore active_hours (testing)")
+    ap.add_argument("--buy-one", action="store_true",
+                    help="list leads on screen, pick one, type BUY to really buy it (saves every step)")
+    args = ap.parse_args()
+
+    settings = load_yaml("settings.yaml")
+    setup_logging(settings)
+    if args.recon:
+        recon(settings)
+        return
+    if args.snapshot:
+        snapshot(settings)
+        return
+    if args.recheck:
+        recheck()
+        return
+    if args.buy_one:
+        buy_one(settings)
+        return
+    run(settings, RulesFile(ROOT / "config" / "rules.yaml"), force_dry_run=args.dry_run,
+        minutes=args.minutes, any_time=args.any_time)
+
+
+if __name__ == "__main__":
+    main()

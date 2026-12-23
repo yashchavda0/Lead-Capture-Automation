@@ -1,0 +1,13 @@
+# Fixed copy of the rules agreed on 2026-12-22, used by tests only.
+# The live config/rules.yaml can change freely without breaking tests.
+lead: {daily_capture_cap: 2, max_age_minutes: 30}
+product:
+  accept_any: [nitrile, powder free]
+  must_have_all: [glove]
+  reject_if_any: [latex, examination, powdered]
+  check_in: [title, category, details]
+quantity: {units: [box, pack], min: null, max: null, require: false}
+order_value: {min: 1000, if_missing: allow_if_quantity, min_quantity_if_missing: 10}
+location: {countries: [], states: [], cities: [], exclude: []}
+buyer: {require_gst: true, require_mobile_verified: false, require_email_verified: false,
+        skip_retail_leads: false, skip_catalog_views: false, min_member_months: null, business_types: []}

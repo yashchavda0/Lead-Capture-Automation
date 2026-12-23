@@ -1,0 +1,7 @@
+chrome_profile/
+data/
+logs/
+recon/
+__pycache__/
+.pytest_cache/
+docs/

@@ -1,0 +1,44 @@
+# Runtime settings. Paths are relative to the project folder, so this file
+# works unchanged on the test PC and the production PC.
+# The running bot re-reads this file when it is saved.
+
+# Never click "Contact Buyer Now" when true: only evaluate and log.
+dry_run: false
+
+# The BuyLead listing page the bot watches.
+buylead_url: https://seller.indiamart.com/bltxn/?pref=recent
+
+# Business hours (24h, local PC time). Bot idles outside this window.
+active_hours:
+  start: 09:00
+  end: '20:00'
+  days: [mon, tue, wed, thu, fri, sat]
+
+# Random wait between two checks of the listing (seconds).
+refresh_seconds: {max: 15, min: 5}
+
+# Full page reload only now and then; other checks are soft refreshes.
+hard_reload_minutes: {max: 7, min: 3}
+
+# Short human-like pause every N minutes.
+micro_pause:
+  every_minutes: {max: 15, min: 10}
+  pause_seconds: {max: 90, min: 30}
+
+# When the page looks unhealthy (slow, error banner), slow down for a while.
+backoff:
+  refresh_seconds: {max: 60, min: 30}
+  duration_minutes: 10
+  slow_page_seconds: 8   # a check slower than this counts as a warning sign
+
+browser:
+  profile_dir: chrome_profile   # login session is kept here; do not share it
+  channel: chrome               # installed Google Chrome; falls back to Playwright Chromium
+  # "maximized" fills the screen. For a fixed size use: {width: 1600, height: 900}
+  window: maximized
+  load_timeout_seconds: 45   # wait this long for the lead page; a slow load is retried 3 times, never a crash
+
+paths:
+  db: data/leads.db
+  logs: logs
+  recon: recon
