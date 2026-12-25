@@ -119,3 +119,13 @@ def test_buys_list_does_not_trigger_keywords():
 
 def test_empty_rules_accept_all():
     assert evaluate(lead(), {}).match
+
+
+def test_buyer_requirements_from_card_and_json():
+    from bot.parser import Lead, apply_json, parse_requirements
+    assert parse_requirements("Requirements: 348|Calls: 6050|Replies: 24925") == 348
+    assert parse_requirements("Requirements: 1,204") == 1204
+    assert parse_requirements("") is None
+    lead = Lead(lead_id="1", title="t", text="")
+    apply_json(lead, {"eto_ofr_buyer_tot_requirement": "57"})
+    assert lead.buyer_requirements == 57

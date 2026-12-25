@@ -5,7 +5,8 @@ Checks run in a fixed order:
   6 location       7 buyer
 
 Strict checks reject the lead at once. With `flexible.enabled`, a few checks
-(GST, unit, age, quantity, order value) may be missed by a strong lead:
+(GST, unit, age, quantity, order value, other product, excluded place) may be
+missed by a strong lead:
 the bot counts the misses and scores the lead's strength from IndiaMART's
 own data, then gives one of four results:
   match   all checks passed                         -> buy
@@ -26,9 +27,10 @@ from .parser import Lead
 
 IF_MISSING = ("reject", "allow", "allow_if_quantity")
 BEND_MODES = ("strict", "anytime", "slow_day")
-BENDABLE = ("gst", "unit", "age", "quantity", "order_value")
+BENDABLE = ("gst", "unit", "age", "quantity", "order_value", "other_product", "location")
 BEND_LABELS = {"gst": "buyer GST verified", "unit": "quantity unit", "age": "lead age",
-               "quantity": "quantity", "order_value": "order value"}
+               "quantity": "quantity", "order_value": "order value",
+               "other_product": "other product in the lead", "location": "excluded place"}
 # Strength signals: points for each are set in flexible.score and should add up to 100.
 # Some signals give part of their points for a weaker value (shown as the share).
 SCORE_LABELS = {
@@ -41,7 +43,10 @@ SCORE_LABELS = {
     "qty": "Big quantity",
     "both_product_words": "All product words",
     "not_retail": "Not retail / catalog view",
-    "member_1y": "Buyer member 1 year+",
+    "member": "Buyer years on IndiaMART",
+    "active_buyer": "Requirements posted",
+    "buyer_calls": "Calls (engagement)",
+    "buyer_replies": "Replies (engagement)",
 }
 SCORE_HELP = {
     "gst": "IndiaMART has verified the buyer's GST number.",
@@ -49,18 +54,31 @@ SCORE_HELP = {
     "email": "IndiaMART has verified the buyer's email.",
     "whatsapp": "The buyer is active on WhatsApp.",
     "fresh": "Full points if 5 min old or less, 2/3 if 30 min or less, 1/3 if 2 hours or less.",
-    "value": "Full points for Rs 10,000 or more, half for Rs 5,000+, a quarter for Rs 1,000+.",
+    "value": "Full points for Rs 50,000 or more, 3/4 for Rs 20,000+, half for Rs 10,000+, "
+             "a quarter for Rs 5,000+, 1/10 for Rs 1,000+.",
     "qty": "Half points when the quantity reaches the minimum for its unit, full points at 5 times that (box minimum 10: half at 10, full at 50; pair minimum 500: half at 500, full at 2,500).",
     "both_product_words": "Every product word appears, e.g. nitrile AND powder free.",
     "not_retail": "IndiaMART does not mark it 'might be a retail lead' or 'just a catalog view'.",
-    "member_1y": "The buyer has been on IndiaMART for a year or more.",
+    "member": "Full points if the buyer has been on IndiaMART 3 years or more, half for 1 year or more.",
+    "active_buyer": "Engagement 'Requirements': how many requirements the buyer has posted on IndiaMART "
+                    "(full / half points at the levels under Engagement levels). Shows a real, active buyer.",
+    "buyer_calls": "Engagement 'Calls': more is better. Full / half points at the levels under Engagement levels. "
+                   "A buyer without this number gets 0 points, never a reject.",
+    "buyer_replies": "Engagement 'Replies': more is better. Full / half points at the levels under Engagement "
+                     "levels. A buyer without this number gets 0 points, never a reject.",
 }
 # Steps inside a signal: (limit, share of the signal's points).
 FRESH_STEPS = ((5, 1.0), (30, 2 / 3), (120, 1 / 3))      # minutes, newest first
-VALUE_STEPS = ((10000, 1.0), (5000, 0.5), (1000, 0.25))   # rupees, biggest first
+VALUE_STEPS = ((50000, 1.0), (20000, 0.75), (10000, 0.5), (5000, 0.25), (1000, 0.1))  # rupees
+MEMBER_STEPS = ((36, 1.0), (12, 0.5))                     # months on IndiaMART
+# Engagement (Requirements | Calls | Replies): full and half points from these levels
+# (flexible.<name>_full / <name>_half). A lead without the number gets 0 points.
+ENGAGEMENT = (("requirements", "buyer_requirements", "active_buyer"),
+              ("calls", "buyer_calls", "buyer_calls"),
+              ("replies", "buyer_replies", "buyer_replies"))
 QTY_STEPS = ((50, 1.0), (10, 0.5))
 # Older files had one entry per step; they map to the full-points entry.
-_OLD_SCORE_KEYS = {"fresh_5min": "fresh", "value_10k": "value", "qty_50": "qty"}
+_OLD_SCORE_KEYS = {"fresh_5min": "fresh", "value_10k": "value", "qty_50": "qty", "member_1y": "member"}
 _DROPPED_SCORE_KEYS = ("fresh_30min", "fresh_2h", "value_5k", "value_1k", "qty_10")
 TIER_BONUS = {"match": 1000, "flex": 500, "backup": 0, "reject": 0}
 CHECK_IN = ("title", "category", "details")
@@ -68,7 +86,9 @@ CHECK_IN = ("title", "category", "details")
 DEFAULTS = {
     "lead": {"daily_capture_cap": 2, "max_age_minutes": 30},
     "product": {"accept_any": [], "must_have_all": [], "reject_if_any": [],
-                "reject_unless_part_of": [], "check_in": list(CHECK_IN)},
+                "reject_unless_part_of": [], "other_products": [], "check_in": list(CHECK_IN),
+                # Words checked in IndiaMART's category only, when category_check is on (strict).
+                "category_check": False, "category_include": [], "category_exclude": []},
     "quantity": {"units": [], "min": None, "min_per_unit": {}, "max": None, "require": False},
     "order_value": {"min": None, "if_missing": "allow", "min_quantity_if_missing": None},
     "location": {"countries": [], "states": [], "cities": [], "exclude": []},
@@ -78,15 +98,22 @@ DEFAULTS = {
     "flexible": {
         "enabled": False,
         "bend": {"gst": "anytime", "unit": "anytime", "age": "anytime",
-                 "quantity": "slow_day", "order_value": "slow_day"},
+                 "quantity": "slow_day", "order_value": "slow_day",
+                 "other_product": "anytime", "location": "anytime"},
         "max_misses": 2,
         "min_score_one_miss": 55,
         "min_score_two_misses": 70,
         "age_never_above_minutes": 720,
         "slow_day_no_buy_hours": 3,
-        # Adds up to 100 (user's choice 2026-12-22: email 0 so the total is 100).
-        "score": {"gst": 20, "mobile": 10, "email": 0, "whatsapp": 5, "fresh": 15, "value": 20,
-                  "qty": 10, "both_product_words": 10, "not_retail": 5, "member_1y": 5},
+        "location_min_order_value": 100000,  # an excluded place is bent only from this order value
+        # Engagement levels: full points from *_full, half from *_half.
+        "requirements_full": 10, "requirements_half": 3,
+        "calls_full": 20, "calls_half": 5,
+        "replies_full": 20, "replies_half": 5,
+        # Adds up to 100 (user's choice 2026-12-23: value, quantity and a real buyer count most).
+        "score": {"gst": 10, "mobile": 0, "email": 0, "whatsapp": 0, "fresh": 10, "value": 25,
+                  "qty": 20, "both_product_words": 10, "not_retail": 10, "member": 10, "active_buyer": 5,
+                  "buyer_calls": 0, "buyer_replies": 0},
     },
 }
 
@@ -203,6 +230,10 @@ def validate(rules: dict) -> list[str]:
                     "age_never_above_minutes", "slow_day_no_buy_hours"):
             if fx.get(key) is None and key in fx:
                 errors.append(f"'flexible.{key}' must be a number")
+        for name in ("requirements", "calls", "replies"):
+            full, half = fx.get(f"{name}_full"), fx.get(f"{name}_half")
+            if isinstance(full, (int, float)) and isinstance(half, (int, float)) and half > full:
+                errors.append(f"'flexible.{name}_half' must not be more than '{name}_full'")
         if fx.get("max_misses") not in (None, 1, 2):
             errors.append(f"'flexible.max_misses' must be 1 or 2 (got {fx.get('max_misses')!r})")
         one, two = fx.get("min_score_one_miss"), fx.get("min_score_two_misses")
@@ -327,8 +358,15 @@ def strength(lead: Lead, rules: dict) -> tuple[float, list[tuple[str, float]]]:
         add("both_product_words")
     if not lead.retail_hint and not lead.catalog_hint:
         add("not_retail")
-    if lead.member_months is not None and lead.member_months >= 12:
-        add("member_1y")
+    if lead.member_months is not None and (s := step(lead.member_months, MEMBER_STEPS, True)):
+        add("member", s[1], f"{s[0] // 12:g}+ year{'s' if s[0] > 12 else ''}")
+    fx = r["flexible"]
+    for name, attr, key in ENGAGEMENT:
+        value = getattr(lead, attr, None)
+        full, half = fx.get(f"{name}_full"), fx.get(f"{name}_half")
+        steps = tuple((lim, share) for lim, share in ((full, 1.0), (half, 0.5)) if lim is not None)
+        if value is not None and steps and (s := step(value, steps, True)):
+            add(key, s[1], f"{s[0]:g}+ {name}")
     return round(sum(p for _, p in parts), 1), parts
 
 
@@ -380,6 +418,20 @@ def evaluate(lead: Lead, rules: dict) -> Decision:
     missing = [w for w in (p.get("must_have_all") or []) if not _has(w, text)]
     if missing:
         return fail("missing word: " + ", ".join(missing))
+    # IndiaMART category words (strict; only when the user turned the check on)
+    if p.get("category_check"):
+        cat = lead.category or ""
+        if bad := _found(p.get("category_exclude"), cat):
+            return fail(f"category word: {bad[0]}")
+        inc = p.get("category_include") or []
+        if inc and not _found(inc, cat):
+            return fail("category has none of: " + ", ".join(inc) + (f" ({cat})" if cat else " (no category shown)"))
+        if inc:
+            reasons.append("category ok")
+    # words of a different product ("coated", "mask"): one bendable miss
+    if other := _found(p.get("other_products"), text):
+        if d := miss("other_product", "other product: " + ", ".join(other)):
+            return d
 
     # 4 quantity (unit and minimum bendable, maximum strict)
     if lead.quantity is None:
@@ -423,17 +475,29 @@ def evaluate(lead: Lead, rules: dict) -> Decision:
         else:
             reasons.append(f"order value {lead.order_value:,.0f}")
 
-    # 6 location (strict)
+    # 6 location: bent only for a really big order (flexible.location_min_order_value)
+    big_order = fx.get("location_min_order_value")
+    big_enough = big_order is not None and (lead.order_value or 0) >= big_order
+
+    def place_miss(why: str) -> Decision | None:
+        if big_enough:
+            return miss("location", f"{why}; order value {lead.order_value:,.0f}")
+        return fail(why)
+
     where = " ".join(x for x in (lead.city, lead.state, lead.country) if x)
     if bad := [x for x in (loc.get("exclude") or []) if x and _has(x, where)]:
-        return fail(f"excluded location: {bad[0]}")
-    for key, value in (("countries", lead.country), ("states", lead.state), ("cities", lead.city)):
-        allowed = loc.get(key) or []
-        if allowed:
-            if not value:
-                return fail(f"location ({key}) not shown")
-            if not any(_same(a, value) for a in allowed):
-                return fail(f"location {value} not in allowed {key}")
+        if d := place_miss(f"excluded location: {bad[0]}"):
+            return d
+    else:
+        for key, value in (("countries", lead.country), ("states", lead.state), ("cities", lead.city)):
+            allowed = loc.get(key) or []
+            if allowed:
+                if not value:
+                    return fail(f"location ({key}) not shown")
+                if not any(_same(a, value) for a in allowed):
+                    if d := place_miss(f"location {value} not in allowed {key}"):
+                        return d
+                    break
 
     # 7 buyer (GST bendable, the rest strict)
     if b.get("require_gst"):

@@ -115,13 +115,14 @@ def open_buyleads(page: Page, settings: dict) -> None:
 
 
 _LIST_READY_JS = """
-([cardSel, btnPattern]) => {
+([cardSel, btnPattern, soldPattern]) => {
   const re = new RegExp(btnPattern, 'i');
+  const sold = new RegExp(soldPattern, 'i');
   const cards = [...document.querySelectorAll(cardSel)].filter(c => c.offsetParent !== null);
   if (!cards.length) return false;
-  // every visible card has its buy button with IndiaMART's lead id
+  // every visible card has its buy button with IndiaMART's lead id, or says "Sold Out"
   const ready = cards.every(c => [...c.querySelectorAll('button')].some(
-    b => re.test(b.innerText || '') && b.getAttribute('data-lead-id')));
+    b => re.test(b.innerText || '') && b.getAttribute('data-lead-id')) || sold.test(c.innerText || ''));
   const n = cards.length;
   if (!ready || window.__imbotLastCount !== n) { window.__imbotLastCount = n; return false; }
   return true;  // same count on two polls in a row: list finished drawing
@@ -132,8 +133,8 @@ _LIST_READY_JS = """
 def wait_for_cards(page: Page, timeout_ms: int = 20000) -> bool:
     """The lead list is drawn by script after the page loads; wait until it is complete."""
     try:
-        page.wait_for_function(_LIST_READY_JS, arg=[S.CARD_SELECTOR, S.CONTACT_BUTTON_RE],
-                               polling=700, timeout=timeout_ms)
+        page.wait_for_function(_LIST_READY_JS, arg=[S.CARD_SELECTOR, S.CONTACT_BUTTON_RE, S.SOLD_OUT_CARD_RE],
+                               polling=100, timeout=timeout_ms)
         return True
     except PWTimeout:
         log.warning("Lead list not ready after %d s. URL: %s", timeout_ms // 1000, page.url)
@@ -159,8 +160,7 @@ def soft_refresh(page: Page) -> bool:
     try:
         if loc.count() and loc.is_visible(timeout=500):
             loc.click(timeout=3000)
-            page.wait_for_load_state("domcontentloaded", timeout=10000)
-            wait_for_cards(page, 10000)
+            wait_for_cards(page, 10000)  # the tab loads data, not a new page
             return True
     except Exception:  # element detached while clicking; harmless
         pass
@@ -184,22 +184,45 @@ def lead_ids_on_page(page: Page) -> set[str]:
         return set()
 
 
-def watch_for_new(page: Page, known_ids: set[str], seconds: float) -> bool:
+def _nap(page: Page, seconds: float, wake=None) -> None:
+    """Wait, letting Playwright deliver network events meanwhile (the sync API only
+    delivers them inside its own calls; a plain sleep would hold them back). Ends
+    early when `wake` is set. Local timer only: nothing is sent to the site."""
+    end = time.time() + seconds
+    while (left := end - time.time()) > 0:
+        if wake is not None and wake.is_set():
+            wake.clear()
+            try:
+                page.wait_for_timeout(150)  # let the page draw the new card
+            except Exception:
+                time.sleep(0.15)
+            return
+        try:
+            page.wait_for_timeout(min(left, 0.1) * 1000)
+        except Exception:
+            time.sleep(min(left, 0.1))
+
+
+def watch_for_new(page: Page, known_ids: set[str], seconds: float, on_read=None, wake=None) -> set[str]:
     """Wait up to `seconds`, reading the open list about once a second.
 
-    IndiaMART adds new leads to the open list by itself. Returns True as soon as a
-    lead id appears that is not in `known_ids` (then the bot checks it at once),
-    False after the full wait. Never reloads, clicks or scrolls.
+    IndiaMART adds new leads to the open list by itself. Returns the new lead ids
+    as soon as one appears that is not in `known_ids` (then the bot checks it at
+    once), or an empty set after the full wait. `on_read()` is called after each
+    successful read. `wake` (a threading.Event, set when IndiaMART's data brings a new
+    lead) cuts the wait short so the page is read at once. Never reloads, clicks or scrolls.
     """
     end = time.time() + max(0.0, seconds)
     while True:
         left = end - time.time()
         if left <= 0:
-            return False
-        time.sleep(min(left, random.uniform(0.8, 1.2)))
+            return set()
+        _nap(page, min(left, random.uniform(0.8, 1.2)), wake)
         ids = lead_ids_on_page(page)
-        if known_ids and ids - known_ids:
-            return True
+        if ids and on_read:
+            on_read()
+        if known_ids and (new := ids - known_ids):
+            return new
 
 
 def human_pause(a: float, b: float) -> None:

@@ -89,6 +89,9 @@ mistake stops the bot with the same message.
 | `product.must_have_all` | All of these words must appear | glove |
 | `product.reject_if_any` | Reject if any of these words appear | latex, examination, powdered |
 | `product.check_in` | Where words are searched: `title`, `category` (IndiaMART's), `details` (requirement rows) | all three |
+| `product.category_check` | Also check IndiaMART's category on its own (settings: tick "Check IndiaMART category") | off |
+| `product.category_include` | Category must have one of these words (empty = any) | none |
+| `product.category_exclude` | Category must not have any of these words | none |
 | `quantity.units` | Allowed units when a quantity is shown (`box` also matches Boxes; `pack` matches Packs, Packet) | box, pack |
 | `quantity.min` / `max` | Quantity limits | none |
 | `quantity.min_per_unit` | Own minimum for a unit, used instead of `min` (also when no order value is shown). Example `{pair: 500}` | none |
@@ -118,6 +121,9 @@ these checks in order:
 3. **Product words**: at least one of `accept_any`, all of `must_have_all`.
    Matching ignores case, allows plurals, and treats "powder free",
    "Powder-free" and "Powderfree" as the same.
+   **Category words** (only when `category_check` is on): checked in the
+   category alone. A word from `category_exclude`, or none of
+   `category_include`, rejects the lead.
 4. **Quantity**: if shown, the unit must be in `units` and within min/max. A unit listed in `min_per_unit` uses its own minimum (10 box is fine, pairs need 500). "Big quantity" strength points: half at the unit's minimum, full at 5 times it.
 5. **Order value**: IndiaMART shows a range. The lower end is used:
    "Rs. 1,000 to 3,000" = 1,000; "Rs. 7.5 - 9 Lakh" = 7,50,000;
@@ -126,12 +132,16 @@ these checks in order:
 6. **Location**, then 7. **Buyer** checks.
 
 **Strict checks** reject the lead at once: reject words, product words,
-excluded locations, allowed countries/states/cities, quantity maximum and the
-buyer checks other than GST.
+quantity maximum and the buyer checks other than GST.
 
 **Flexible checks** (section `flexible:`, or "Flexible leads" in the settings
-page) may be missed by a strong lead: buyer GST, unit and age (any time), and
-quantity minimum and order value (slow day only, by default).
+page) may be missed by a strong lead: buyer GST, unit, age and other products
+(any time), quantity minimum and order value (slow day only, by default).
+- **Other products**: a word from `product.other_products` (e.g. coated, mask)
+  counts as one missed check.
+- **Excluded place** (excluded or not-allowed city/state/country) counts as one
+  missed check only when the order value is at least
+  `flexible.location_min_order_value` (Rs 1,00,000); below that it is rejected.
 
 Every lead gets a **strength** score from IndiaMART's own data. The points
 add up to 100, so strength reads like a percentage. Change them with the
@@ -140,16 +150,22 @@ can scale your changes back to 100, and previews today's leads):
 
 | Signal | Points | Part points |
 |---|---|---|
-| GST verified | 20 | |
-| Mobile verified | 10 | |
-| Email verified | 0 | |
-| WhatsApp active | 5 | |
-| Fresh lead | 15 | full within 5 min, 2/3 within 30 min, 1/3 within 2 h |
-| Big order value | 20 | full for Rs 10,000+, half for 5,000+, quarter for 1,000+ |
-| Big quantity (box/pack) | 10 | full for 50+, half for 10+ |
+| Big order value | 25 | full Rs 50,000+, 3/4 20,000+, 1/2 10,000+, 1/4 5,000+, 1/10 1,000+ |
+| Big quantity | 20 | half at the unit's minimum, full at 5 times it (box: 10 / 50; pair: 500 / 2,500) |
+| GST verified | 10 | |
+| Fresh lead | 10 | full within 5 min, 2/3 within 30 min, 1/3 within 2 h |
 | All product words (nitrile and powder free) | 10 | |
-| Not marked retail lead or catalog view | 5 | |
-| Buyer on IndiaMART 1 year or more | 5 | |
+| Not marked retail lead or catalog view | 10 | |
+| Buyer years on IndiaMART | 10 | full 3 years+, half 1 year+ |
+| Requirements posted (engagement) | 5 | full 10+, half 3+ |
+| Calls (engagement) | 0 | full 20+, half 5+ |
+| Replies (engagement) | 0 | full 20+, half 5+ |
+| Mobile / Email verified, WhatsApp active | 0 | |
+
+Engagement (Requirements / Calls / Replies) is shown only for some buyers. A
+buyer without it gets no points for it and is not rejected. The full / half
+levels are under "Engagement levels" in Flexible leads
+(`flexible.requirements_full`, `calls_half`, ...).
 
 Result:
 
@@ -240,6 +256,13 @@ bot runs takes effect within about 15 s and the log says `Now LIVE` or
 - Stops and beeps if it sees a login page, OTP, captcha or "unusual activity".
   Fix it in the Chrome window and the bot resumes by itself.
 - Stops if your BuyLead credits run out.
+- Two kinds of beep: 3 short high beeps mean look at the Chrome window
+  (login, captcha, no credits, page errors). 2 long low beeps mean Chrome is
+  fine: restart the bot (program or settings were updated) or fix `rules.yaml`.
+  The log line after `ATTENTION NEEDED` says which. The settings page also
+  shows each beep at the top with what to do; press Dismiss once it is dealt
+  with. Restarting the bot clears restart alerts, and a login/captcha alert
+  goes away by itself once the page works again.
 - If IndiaMART or the internet is slow, it waits up to `load_timeout_seconds`
   (45 s) for the page, tries 3 times 20–40 s apart, then keeps going and tries
   again on the next check. After 5 failed checks in a row it beeps and waits

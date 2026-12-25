@@ -24,6 +24,7 @@ def app(tmp_path, monkeypatch):
     shutil.copy(ROOT / "tests" / "fixtures" / "rules_2026-12-22.yaml", cfg / "rules.yaml")
     settings = config_io.load_yaml(ROOT / "config" / "settings.yaml")
     settings["paths"]["db"] = str(tmp_path / "none.db")
+    settings["paths"]["logs"] = str(tmp_path / "logs")  # never show the real bot's alerts
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
@@ -134,7 +135,7 @@ def test_save_flexible_section(app):
     fx = rules["flexible"]
     assert fx["enabled"] is True and fx["min_score_one_miss"] == 50
     assert fx["bend"]["gst"] == "slow_day" and fx["bend"]["unit"] == "anytime"
-    assert fx["score"]["gst"] == 20
+    assert fx["score"]["gst"] == 10  # points of 2026-12-23
 
 
 def test_save_reject_exception(app):
@@ -149,11 +150,11 @@ def test_save_reject_exception(app):
 
 def test_strength_points_total_scale_and_save(app):
     at, cfg = app
-    by_label(at.slider, "GST verified").set_value(40).run()   # total 120
+    by_label(at.slider, "GST verified").set_value(40).run()   # total 130 (GST was 10)
     assert not at.exception, at.exception
     save = next(b for b in at.button if b.label == "Save points")
     assert save.disabled
-    assert any("over 100 by 20" in str(w.value) for w in at.warning)
+    assert any("over 100 by 30" in str(w.value) for w in at.warning)
     next(b for b in at.button if b.label == "Scale to 100").click().run()
     total = sum(s.value for s in at.slider if s.label in R.SCORE_LABELS.values())
     assert total == 100
@@ -161,7 +162,7 @@ def test_strength_points_total_scale_and_save(app):
     assert not at.exception, at.exception
     rules, errors = R.load(cfg / "rules.yaml")
     assert errors == [] and R.score_total(rules["flexible"]["score"]) == 100
-    assert 33 <= rules["flexible"]["score"]["gst"] <= 34  # 40 of 120, scaled to 100
+    assert 30 <= rules["flexible"]["score"]["gst"] <= 31  # 40 of 130, scaled to 100
 
 
 def test_not_bought_reason_shows_in_leads_tab(tmp_path, monkeypatch):
@@ -192,15 +193,139 @@ def test_not_bought_reason_shows_in_leads_tab(tmp_path, monkeypatch):
 
 def test_save_minimum_per_unit(app):
     at, cfg = app
-    by_label(at.multiselect, "Allowed quantity units").set_value(["box", "pack", "pair"])
-    by_label(at.button, "Save rules").click()
-    at.run()
-    assert any("Rules saved" in str(s.proto) for s in at.success)
+    by_label(at.multiselect, "Allowed quantity units").set_value(["box", "pair", "carton"]).run()
+    # Every allowed unit gets its own minimum box at once, before saving.
+    assert {"Minimum box", "Minimum pair", "Minimum carton"} <= {n.label for n in at.number_input}
+    assert by_label(at.number_input, "Minimum carton").value is None or \
+        by_label(at.number_input, "Minimum carton").value >= 0
+    by_label(at.number_input, "Minimum box").set_value(10)
     by_label(at.number_input, "Minimum pair").set_value(500)
+    by_label(at.number_input, "Minimum carton").set_value(2)
     by_label(at.button, "Save rules").click()
     at.run()
     assert not at.exception, at.exception
     rules, errors = R.load(cfg / "rules.yaml")
     assert errors == []
-    assert rules["quantity"]["min_per_unit"] == {"pair": 500}
-    assert by_label(at.number_input, "Minimum box").value is None  # blank = general minimum
+    assert rules["quantity"]["units"] == ["box", "pair", "carton"]
+    assert rules["quantity"]["min_per_unit"] == {"box": 10, "pair": 500, "carton": 2}
+    # A unit taken out of the list loses its box and its minimum.
+    by_label(at.multiselect, "Allowed quantity units").set_value(["box", "pair"]).run()
+    assert "Minimum carton" not in {n.label for n in at.number_input}
+
+
+def test_blank_unit_minimum_uses_general_minimum(app):
+    at, cfg = app
+    by_label(at.multiselect, "Allowed quantity units").set_value(["box", "carton"]).run()
+    by_label(at.number_input, "Minimum quantity").set_value(10)
+    by_label(at.number_input, "Minimum carton").set_value(None)
+    by_label(at.button, "Save rules").click()
+    at.run()
+    assert not at.exception, at.exception
+    rules, errors = R.load(cfg / "rules.yaml")
+    assert errors == [] and rules["quantity"]["units"] == ["box", "carton"]
+    assert "carton" not in rules["quantity"]["min_per_unit"]  # falls back to 10
+
+
+def test_save_other_products_and_place_bend(app):
+    at, cfg = app
+    by_label(at.multiselect, "Other products (counts as one missed check)").set_value(["coated", "mask"])
+    by_label(at.number_input, "Excluded place only when order value is at least (₹)").set_value(150000)
+    by_label(at.button, "Save rules").click()
+    at.run()
+    assert not at.exception, at.exception
+    rules, errors = R.load(cfg / "rules.yaml")
+    assert errors == []
+    assert rules["product"]["other_products"] == ["coated", "mask"]
+    assert rules["flexible"]["location_min_order_value"] == 150000
+    labels = {s.label for s in at.slider}
+    assert {"Buyer years on IndiaMART", "Requirements posted", "Calls (engagement)",
+            "Replies (engagement)"} <= labels
+
+
+def test_beep_alerts_show_and_dismiss(app):
+    from bot import alerts
+    at, cfg = app
+    path = Path(config_io.load_yaml(cfg / "settings.yaml")["paths"]["logs"]) / alerts.FILE_NAME
+    assert not at.error and not at.warning  # no alerts, nothing shown
+    alerts.add(path, "restart", "bot program updated; restart to use it")
+    alerts.add(path, "chrome", "login page. Fix it in the Chrome window")
+    at.run()
+    assert "Restart the bot (Chrome is fine)" in [w.title for w in at.warning] or any(
+        "restart to use it" in w.value for w in at.warning)
+    assert any("login page" in e.value for e in at.error)
+    first = alerts.load(path)[0]["id"]
+    at.button(key=f"dismiss_{first}").click().run()
+    assert [a["kind"] for a in alerts.load(path)] == ["chrome"]
+    assert not at.warning
+
+
+def test_refresh_button_shows_a_lead_seen_after_the_page_opened(tmp_path, monkeypatch):
+    from bot.parser import Lead
+    from bot.store import Store
+
+    db = tmp_path / "leads.db"
+    store = Store(db)
+    first = Lead(lead_id="201", title="First Nitrile Gloves", text="t", city="Surat", quantity=20, unit="box")
+    store.mark_seen(first)
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    shutil.copy(ROOT / "tests" / "fixtures" / "rules_2026-12-22.yaml", cfg / "rules.yaml")
+    settings = config_io.load_yaml(ROOT / "config" / "settings.yaml")
+    settings["paths"]["db"] = str(db)
+    (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
+    monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
+    at.run()
+    page = lambda: " ".join(str(e.proto) for e in at.main)  # noqa: E731
+    assert "First Nitrile Gloves" in page() and "Second Nitrile Gloves" not in page()
+
+    store.mark_seen(Lead(lead_id="202", title="Second Nitrile Gloves", text="t", city="Pune",
+                         quantity=20, unit="box"))
+    at.run()
+    assert "Second Nitrile Gloves" not in page()  # still the 30 s cache
+    by_label(at.button, "Refresh").click()
+    at.run()
+    assert not at.exception, at.exception
+    assert "Second Nitrile Gloves" in page()
+    assert any("Leads as of" in str(c.value) for c in at.caption)
+
+
+def test_sold_out_before_seen_shows_in_leads_tab(tmp_path, monkeypatch):
+    from bot.parser import Lead
+    from bot.store import Store
+
+    db = tmp_path / "leads.db"
+    store = Store(db)
+    sold = Lead(lead_id="302", title="Nitrile Examination Gloves", text="Sold Out!", city="Bulandshahr",
+                quantity=5000, unit="pair", order_value=50000, gst=True, sold_out_on_arrival=True)
+    store.mark_seen(sold)
+    store.record_capture(sold, "sold_out_before_seen", "already sold out when it reached the list", "match")
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    shutil.copy(ROOT / "tests" / "fixtures" / "rules_2026-12-22.yaml", cfg / "rules.yaml")
+    settings = config_io.load_yaml(ROOT / "config" / "settings.yaml")
+    settings["paths"]["db"] = str(db)
+    (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
+    monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
+    at.run()
+    assert not at.exception, at.exception
+    assert "Sold out before the bot saw it" in " ".join(str(e.proto) for e in at.main)
+
+
+def test_category_check_box_and_engagement_levels(app):
+    at, cfg = app
+    assert "Category must have one of" not in {m.label for m in at.multiselect}  # hidden until ticked
+    by_label(at.checkbox, "Check IndiaMART category").check().run()
+    by_label(at.multiselect, "Category must have one of").set_value(["nitrile"])
+    by_label(at.multiselect, "Category must not have").set_value(["surgical"])
+    by_label(at.number_input, "Calls: full points from").set_value(40)
+    by_label(at.button, "Save rules").click()
+    at.run()
+    assert not at.exception, at.exception
+    rules, errors = R.load(cfg / "rules.yaml")
+    assert errors == []
+    assert rules["product"]["category_check"] is True
+    assert rules["product"]["category_include"] == ["nitrile"]
+    assert rules["product"]["category_exclude"] == ["surgical"]
+    assert rules["flexible"]["calls_full"] == 40

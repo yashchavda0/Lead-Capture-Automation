@@ -14,7 +14,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from bot import config_io
+from bot import alerts, config_io
 from bot import rules as R
 from bot.parser import Lead
 
@@ -26,6 +26,8 @@ SETTINGS_PATH = CONFIG / "settings.yaml"
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 WORD_SUGGESTIONS = ["nitrile", "powder free", "glove", "latex", "examination", "powdered",
                     "vinyl", "surgical", "sterile", "industrial", "sample"]
+OTHER_PRODUCT_SUGGESTIONS = ["coated", "cut resistant", "mask", "apron", "sanitizer", "shoe cover",
+                             "safety", "industrial", "household"]
 UNIT_SUGGESTIONS = ["box", "pack", "pair", "piece", "carton", "kg"]
 BUSINESS_TYPES = ["Manufacturer", "Wholesaler", "Retailer", "Distributor / Channel Partner",
                   "Exporter", "Service Provider"]
@@ -82,7 +84,11 @@ OUTCOME_LABELS = {
     "not_clicked": "Not bought: could not click",
     "skipped_cap": "Not bought: daily limit reached",
     "skipped_duplicate": "Not bought: same lead tried earlier",
+    "sold_out_before_seen": "Sold out before the bot saw it",
 }
+
+
+READ_AT: dict[str, datetime] = {}  # day -> when load_day last read the database
 
 
 @st.cache_data(ttl="30s")
@@ -94,6 +100,7 @@ def load_day(db: str, day: str) -> list[dict]:
     (`buy_status`, `buy_detail`, `buy_at`) if it tried to buy.
     """
     import json
+    READ_AT[day] = datetime.now()
     if not Path(db).exists():
         return []
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -144,6 +151,46 @@ if rule_errors:
 
 st.title("IndiaMART lead bot")
 st.caption("Changes are saved to the config folder. A running bot picks them up within about 15 seconds.")
+
+
+def alerts_path() -> Path:
+    s = config_io.load_yaml(SETTINGS_PATH)
+    return ROOT / s.get("paths", {}).get("logs", "logs") / alerts.FILE_NAME
+
+
+# What each beep asks of you. Chrome problems: 3 high beeps. Others: 2 low beeps.
+ALERT_TITLES = {
+    "chrome": ("Look at the Chrome window", st.error),
+    "restart": ("Restart the bot (Chrome is fine)", st.warning),
+    "rules": ("Fix config/rules.yaml (Chrome is fine)", st.warning),
+}
+
+
+def _dismiss(ids) -> None:
+    alerts.remove(alerts_path(), ids=set(ids))
+
+
+@st.fragment(run_every="10s")
+def alert_list() -> None:
+    """Why the bot beeped. Dismiss an alert once it is dealt with; the details stay in the log."""
+    items = alerts.load(alerts_path())
+    if not items:
+        return
+    for a in items:
+        title, show = ALERT_TITLES.get(a.get("kind"), ALERT_TITLES["chrome"])
+        when = str(a.get("last", ""))[11:16]
+        times = f", {a['count']} times" if int(a.get("count", 1)) > 1 else ""
+        with st.container(horizontal=True, vertical_alignment="center"):
+            show(f"{a.get('msg', '')}  \nLast beep {when}{times}. Details in the bot log.",
+                 title=title, width="stretch")
+            st.button("Dismiss", key=f"dismiss_{a['id']}", icon=":material/close:",
+                      on_click=_dismiss, args=([a["id"]],))
+    if len(items) > 1:
+        st.button("Dismiss all", key="dismiss_all", icon=":material/clear_all:",
+                  on_click=_dismiss, args=([a["id"] for a in items],))
+
+
+alert_list()
 
 
 @st.fragment(run_every="30s")
@@ -254,7 +301,9 @@ rules_tab, bot_tab, leads_tab = st.tabs(["Lead rules", "Bot settings", "Leads"])
 # ---------------------------------------------------------------- lead rules
 with rules_tab:
     L, P, Q, O, LOC, B = (rules[k] for k in ("lead", "product", "quantity", "order_value", "location", "buyer"))
-    with st.form("rules_form", border=False):
+    # No st.form here: a unit added to "Allowed quantity units" must get its own
+    # minimum box at once, which a form only shows after saving.
+    with st.container():
         with st.container(border=True):
             st.subheader("Limits", divider="gray")
             c1, c2 = st.columns(2)
@@ -280,9 +329,28 @@ with rules_tab:
                 "Not a reject word when part of", options_with(P.get("reject_unless_part_of", []), ["latex free"]),
                 default=P.get("reject_unless_part_of", []), accept_new_options=True, placeholder="None",
                 help='Example: "latex free" keeps "Latex Free Nitrile Gloves" although "latex" is a reject word.')
+            other_products = st.multiselect(
+                "Other products (counts as one missed check)",
+                options_with(P.get("other_products", []), OTHER_PRODUCT_SUGGESTIONS),
+                default=P.get("other_products", []), accept_new_options=True, placeholder="None",
+                help='Words of a different product, e.g. "coated" in "Nitrile Coated Safety Gloves". '
+                     "A lead with one counts as missing a check: a strong lead may still be bought "
+                     "(see Flexible leads).")
             check_in = st.pills("Search these parts of the lead", list(WHERE_LABELS), selection_mode="multi",
                                 default=P["check_in"], format_func=WHERE_LABELS.get,
                                 help="The buyer's own 'Buys' and 'Sells' lists are never searched.")
+            cat_on = st.checkbox("Check IndiaMART category", value=bool(P.get("category_check")),
+                                 help='Words checked in the category only, e.g. "Disposable Gloves > Powder '
+                                      'Free Nitrile Gloves". Strict: a lead that fails is rejected.')
+            cat_inc, cat_exc = P.get("category_include", []), P.get("category_exclude", [])
+            if cat_on:
+                c1, c2 = st.columns(2)
+                cat_inc = c1.multiselect("Category must have one of", options_with(cat_inc, WORD_SUGGESTIONS),
+                                         default=cat_inc, accept_new_options=True, placeholder="Any category",
+                                         key="cat_include")
+                cat_exc = c2.multiselect("Category must not have", options_with(cat_exc, WORD_SUGGESTIONS),
+                                         default=cat_exc, accept_new_options=True, placeholder="None",
+                                         key="cat_exclude")
 
         with st.container(border=True):
             st.subheader("Quantity and order value", divider="gray")
@@ -291,20 +359,22 @@ with rules_tab:
                                    help="Checked only when the lead shows a quantity. 'box' also matches Boxes; "
                                         "'pack' matches Packs and Packet. Empty = any unit.")
             c1, c2, c3 = st.columns(3, vertical_alignment="bottom")
-            q_min = c1.number_input("Minimum quantity", min_value=0.0, value=as_float(Q["min"]), placeholder="No limit")
+            q_min = c1.number_input("Minimum quantity", min_value=0.0, value=as_float(Q["min"]), placeholder="No limit",
+                                    help="Used when the lead shows no unit, or when any unit is allowed.")
             q_max = c2.number_input("Maximum quantity", min_value=0.0, value=as_float(Q["max"]), placeholder="No limit")
             q_req = c3.toggle("Reject leads with no quantity", value=bool(Q["require"]))
             per_unit = Q.get("min_per_unit") or {}
-            unit_rows = list(dict.fromkeys([*Q["units"], *per_unit]))
+            unit_rows = clean(units)  # every allowed unit, also one just added
             unit_mins = {}
             if unit_rows:
-                st.caption("Minimum for each unit. Leave blank to use 'Minimum quantity'. "
-                           "Example: 10 box is enough, but pairs need 500. "
-                           "A unit you add above gets its own box after you save.")
+                st.markdown("**Minimum quantity for each allowed unit**")
+                st.caption("Each unit has its own minimum, e.g. 10 box but 500 pair. "
+                           "A unit you add above gets its box here at once. "
+                           "Blank = use 'Minimum quantity'.")
                 cols = st.columns(min(len(unit_rows), 4))
                 for i, u in enumerate(unit_rows):
                     unit_mins[u] = cols[i % len(cols)].number_input(
-                        f"Minimum {u}", min_value=0.0, value=as_float(per_unit.get(u)),
+                        f"Minimum {u}", min_value=0.0, value=as_float(per_unit.get(u, Q["min"])),
                         placeholder="Same as minimum quantity", key=f"unit_min_{u}")
             c1, c2 = st.columns(2)
             v_min = c1.number_input("Minimum order value (₹)", min_value=0, value=as_int(O["min"]), step=500,
@@ -349,7 +419,8 @@ with rules_tab:
         with st.container(border=True):
             st.subheader("Flexible leads", divider="gray")
             st.caption("Buy a strong lead even if it misses one or two of these checks. Reject words, product "
-                       "words, excluded locations and the other buyer checks are never bent.")
+                       "words and the other buyer checks are never bent. An excluded place is bent only "
+                       "for a really big order (set below).")
             fx_on = st.toggle("Buy strong leads that miss some checks", value=bool(FX["enabled"]))
             st.markdown("**Which checks may be missed**")
             bend_new = {}
@@ -372,19 +443,38 @@ with rules_tab:
                                          help="Even a strong lead is skipped past this age.")
             fx_hours = c2.number_input("Slow day: nothing bought for (hours)", min_value=0.0, max_value=24.0,
                                        value=float(FX["slow_day_no_buy_hours"]), step=0.5)
+            fx_place = st.number_input("Excluded place only when order value is at least (₹)", min_value=0,
+                                       value=as_int(FX.get("location_min_order_value")), step=10000,
+                                       placeholder="Never",
+                                       help="A lead from an excluded city, state or country counts as one missed "
+                                            "check only from this order value; below it, it is rejected. "
+                                            "Blank = never bent.")
+            st.markdown("**Engagement levels** (Requirements | Calls | Replies on the card)")
+            st.caption("More is better: full points from the first number, half from the second. A buyer "
+                       "without the number gets 0 points for it, never a reject. Points are set under "
+                       "**Strength points** below.")
+            eng = {}
+            for name, label in (("requirements", "Requirements"), ("calls", "Calls"), ("replies", "Replies")):
+                c1, c2 = st.columns(2)
+                eng[f"{name}_full"] = c1.number_input(f"{label}: full points from", min_value=0, step=1,
+                                                      value=as_int(FX.get(f"{name}_full")), placeholder="Off")
+                eng[f"{name}_half"] = c2.number_input(f"{label}: half points from", min_value=0, step=1,
+                                                      value=as_int(FX.get(f"{name}_half")), placeholder="Off")
             st.caption("What makes a lead strong is set under **Strength points** below.")
 
-        saved = st.form_submit_button("Save rules", type="primary", icon=":material/save:")
+        saved = st.button("Save rules", type="primary", icon=":material/save:")
 
     if saved:
         new_rules = {
             "lead": {"daily_capture_cap": int(cap), "max_age_minutes": none_if_blank(max_age)},
             "product": {"accept_any": clean(accept_any), "must_have_all": clean(must_all),
                         "reject_if_any": clean(reject_any), "reject_unless_part_of": clean(reject_except),
+                        "other_products": clean(other_products),
+                        "category_check": bool(cat_on), "category_include": clean(cat_inc),
+                        "category_exclude": clean(cat_exc),
                         "check_in": list(check_in)},
             "quantity": {"units": clean(units), "min": none_if_blank(q_min),
-                         "min_per_unit": {u: none_if_blank(v) for u, v in unit_mins.items()
-                                          if v is not None and (not clean(units) or u in clean(units))},
+                         "min_per_unit": {u: none_if_blank(v) for u, v in unit_mins.items() if v is not None},
                          "max": none_if_blank(q_max), "require": bool(q_req)},
             "order_value": {"min": none_if_blank(v_min), "if_missing": if_missing,
                             "min_quantity_if_missing": none_if_blank(q_if_missing)},
@@ -397,6 +487,8 @@ with rules_tab:
                          "min_score_one_miss": int(fx_one), "min_score_two_misses": int(fx_two),
                          "age_never_above_minutes": int(fx_ceiling),
                          "slow_day_no_buy_hours": none_if_blank(fx_hours),
+                         "location_min_order_value": none_if_blank(fx_place),
+                         **{k: none_if_blank(v) for k, v in eng.items()},
                          "score": dict(FX["score"])},
         }
         errors = R.validate(new_rules)
@@ -501,6 +593,8 @@ def outcome(r: dict, now) -> str:
         if why and r["buy_status"] == "dry_run":
             return f"Would buy ({why}, test mode)"
         return f"{label} ({why})" if why and r["buy_status"] == "captured" else label
+    if r.get("sold_out_on_arrival"):
+        return "Sold out before the bot saw it"
     return NOT_BOUGHT.get(r.get("bot_tier") or now.tier, "Rejected")
 
 
@@ -589,7 +683,13 @@ with leads_tab:
         day = st.date_input("Day", value=date.today(), max_value=date.today(), format="DD/MM/YYYY")
         show = st.segmented_control("Show", ["All", "Bought or tried", "Matched", "Held", "Rejected"],
                                     default="All", required=True)
+        # Runs before the page is drawn again, so the status row on top is fresh too.
+        st.button("Refresh", icon=":material/refresh:", on_click=load_day.clear,
+                  help="Read the newest leads the bot has seen. Without it the list updates every 30 s "
+                       "when you use the page.")
     rows = load_day(str(db_path()), day.isoformat())
+    if read_at := READ_AT.get(day.isoformat()):
+        st.caption(f"Leads as of {read_at:%H:%M:%S}")
     current, _ = R.load(RULES_PATH)
     current = current or R.normalize({})
     fields = set(Lead.__dataclass_fields__)
@@ -598,11 +698,13 @@ with leads_tab:
         lead = Lead(**{k: v for k, v in r.items() if k in fields})
         now = R.evaluate(lead, current)
         res = outcome(r, now)
+        # A sold-out card counts as matched only if it would have been bought (it then has a buy row).
+        sold_reject = bool(r.get("sold_out_on_arrival")) and not r["buy_status"]
         keep = (show == "All"
                 or (show == "Bought or tried" and r["buy_status"])
-                or (show == "Matched" and res not in ("Rejected", "Held for slow day"))
+                or (show == "Matched" and res not in ("Rejected", "Held for slow day") and not sold_reject)
                 or (show == "Held" and res == "Held for slow day")
-                or (show == "Rejected" and res == "Rejected"))
+                or (show == "Rejected" and (res == "Rejected" or sold_reject)))
         if keep:
             shown.append((r, lead, now, res))
 

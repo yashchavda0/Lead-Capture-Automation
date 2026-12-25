@@ -40,6 +40,9 @@ class Store:
     def __init__(self, path: str | Path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
+        # WAL: fast commits, and the settings app can read while the bot writes.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
         # Columns added after the first version: add them to older databases.
         for table, col in (("captured_leads", "city"), ("seen_leads", "lead_json"),
@@ -72,6 +75,20 @@ class Store:
         ).fetchall()
         return [{"first_seen": at, **json.loads(js)} for at, js in rows]
 
+    def save_batch(self, items) -> None:
+        """Seen leads and their decisions from one check, in one commit: [(lead, decision), ...]."""
+        now = self._now()
+        for lead, decision in items:
+            self.db.execute(
+                "INSERT OR IGNORE INTO seen_leads (lead_id, first_seen, title, text, lead_json) VALUES (?,?,?,?,?)",
+                (lead.lead_id, now, lead.title, lead.text, json.dumps(asdict(lead), ensure_ascii=False)))
+            self.db.execute(
+                "INSERT INTO decisions (lead_id, at, match, score, reasons, title, tier) VALUES (?,?,?,?,?,?,?)",
+                (lead.lead_id, now, int(decision.match), decision.score,
+                 json.dumps(decision.reasons, ensure_ascii=False), lead.title,
+                 getattr(decision, "tier", "") or ("match" if decision.match else "reject")))
+        self.db.commit()
+
     def record_decision(self, lead, decision) -> None:
         self.db.execute(
             "INSERT INTO decisions (lead_id, at, match, score, reasons, title, tier) VALUES (?,?,?,?,?,?,?)",
@@ -91,6 +108,15 @@ class Store:
         return self.db.execute(
             f"SELECT 1 FROM captured_leads WHERE lead_id=? AND status NOT IN ({marks})",
             (lead_id, *self.NOT_ATTEMPTS),
+        ).fetchone() is not None
+
+    def seen_title_today(self, lead) -> bool:
+        """A lead with this title was already read today under another id (e.g. while it was
+        still buyable, before its card turned "Sold Out")."""
+        today = datetime.now().date().isoformat()
+        return self.db.execute(
+            "SELECT 1 FROM seen_leads WHERE title=? AND first_seen >= ? AND lead_id != ?",
+            (lead.title, today, lead.lead_id),
         ).fetchone() is not None
 
     def similar_attempted(self, lead, hours: int = 24) -> bool:

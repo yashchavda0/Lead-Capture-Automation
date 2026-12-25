@@ -48,9 +48,16 @@ IMPECT = lead(title="Impect Powder Free Nitrile Gloves", quantity=10000, unit="p
               whatsapp=True, member_months=24)
 
 
+# The same buyer as TEGAMEN, but on IndiaMART 4 years with 20 requirements posted.
+TEGAMEN_ACTIVE = lead(title="Tegamen Nitrile Gloves Powder Free", quantity=10, order_value=2200, gst=False,
+                      member_since="4+ years", member_months=48, buyer_requirements=20)
+
+
+# Points of 2026-12-23 (value, quantity and a real buyer count most): small GST-less
+# orders from little-known buyers (TEGAMEN, KIMTECH) are no longer strong enough.
 @pytest.mark.parametrize("ld, tier, strength", [
-    (TEGAMEN, "flex", 55), (KIMTECH, "flex", 55), (Q_LOVES, "backup", 60), (PINK, "reject", 40),
-    (IMPECT, "match", 100),  # 10,000 pair: full "Big quantity" points since per-unit minimums
+    (TEGAMEN, "reject", 47.5), (KIMTECH, "reject", 45), (Q_LOVES, "reject", 35), (PINK, "reject", 21.7),
+    (IMPECT, "match", 90), (TEGAMEN_ACTIVE, "flex", 57.5),
 ])
 def test_calibration_leads(ld, tier, strength):
     d = R.evaluate(ld, RULES)
@@ -59,9 +66,10 @@ def test_calibration_leads(ld, tier, strength):
 
 
 def test_flex_records_the_missed_check():
-    d = R.evaluate(TEGAMEN, RULES)
+    d = R.evaluate(TEGAMEN_ACTIVE, RULES)
     assert d.misses == ["buyer GST not verified"]
-    assert ("GST verified", 20) not in d.strength_parts and ("Mobile verified", 10) in d.strength_parts
+    labels = [label for label, _ in d.strength_parts]
+    assert "GST verified" not in labels and "Requirements posted (10+ requirements)" in labels
 
 
 def test_strict_checks_are_never_bent():
@@ -74,8 +82,8 @@ def test_strict_checks_are_never_bent():
 
 def test_two_misses_need_the_higher_bar():
     two = lead(title="Powder Free Nitrile Gloves", gst=False, unit="piece", order_value=50000,
-               email_verified=True, whatsapp=True, member_months=24)
-    d = R.evaluate(two, RULES)  # misses unit + GST; strength 10+5+5+15+20+10+5+5 = 75
+               email_verified=True, whatsapp=True, member_months=48, buyer_requirements=20)
+    d = R.evaluate(two, RULES)  # misses unit + GST; strength fresh 10 + value 25 + words 10 + not retail 10 + member 10 + active 5 = 70
     assert d.tier == "flex" and len(d.misses) == 2 and d.strength >= 70
     weak = lead(gst=False, unit="piece", order_value=500)
     assert R.evaluate(weak, RULES).tier == "reject"
@@ -87,7 +95,7 @@ def test_three_misses_rejected_even_if_strong():
 
 
 def test_slow_day_checks_make_a_backup():
-    d = R.evaluate(lead(quantity=5, order_value=20000, email_verified=True, whatsapp=True), RULES)
+    d = R.evaluate(lead(quantity=5, order_value=20000, member_months=48, buyer_requirements=20), RULES)
     assert d.tier == "backup" and not d.match
 
 
@@ -101,7 +109,7 @@ def test_age_ceiling_is_never_bent():
 def test_strict_mode_per_check():
     rules = copy.deepcopy(RULES)
     rules["flexible"]["bend"]["gst"] = "strict"
-    d = R.evaluate(TEGAMEN, rules)
+    d = R.evaluate(TEGAMEN_ACTIVE, rules)
     assert d.tier == "reject" and d.reasons[-1] == "buyer GST not verified"
 
 
@@ -156,7 +164,7 @@ def test_slow_day_active():
 
 def test_pick_backup_takes_strongest_on_screen():
     weak = lead(lead_id="11", quantity=5, order_value=20000)
-    strong = lead(lead_id="12", quantity=5, order_value=20000, email_verified=True, whatsapp=True)
+    strong = lead(lead_id="12", quantity=5, order_value=20000, member_months=48, buyer_requirements=20)
     gone = lead(lead_id="13", quantity=5, order_value=90000, email_verified=True, whatsapp=True, member_months=30)
     picked, d = pick_backup([weak, strong], {"11", "12", "13"}, RULES)
     assert picked.lead_id == "12" and d.tier == "backup"
@@ -167,7 +175,7 @@ def test_pick_backup_takes_strongest_on_screen():
 
 def test_store_held_leads_and_last_buy(tmp_path):
     store = Store(tmp_path / "leads.db")
-    held = lead(lead_id="21", quantity=5, order_value=20000, email_verified=True)
+    held = lead(lead_id="21", quantity=5, order_value=20000, member_months=48, buyer_requirements=20)
     match = lead(lead_id="22")
     for ld in (held, match):
         store.mark_seen(ld)
@@ -223,8 +231,9 @@ def test_steps_give_part_of_the_points():
     assert pts(age_minutes=3, order_value=None, quantity=None) == 30
     assert pts(age_minutes=20, order_value=None, quantity=None) == 20
     assert pts(age_minutes=100, order_value=None, quantity=None) == 10
-    assert pts(age_minutes=500, order_value=6000, quantity=None) == 20
-    assert pts(age_minutes=500, order_value=1500, quantity=20) == 10 + 15
+    assert pts(age_minutes=500, order_value=6000, quantity=None) == 10      # 1/4 of 40
+    assert pts(age_minutes=500, order_value=1500, quantity=20) == 4 + 15    # 1/10 of 40, half of 30
+    assert pts(age_minutes=500, order_value=25000, quantity=50) == 30 + 30  # 3/4 of 40, full 30
 
 
 def test_old_points_layout_still_reads():
@@ -289,3 +298,151 @@ def test_min_per_unit_written_and_read_back(tmp_path):
     f.write_text(config_io.render_rules(UNIT_RULES), encoding="utf-8")
     rules, errors = R.load(f)
     assert errors == [] and rules["quantity"]["min_per_unit"] == {"pair": 500}
+
+
+# Points of 2026-12-23 and the two new bendable checks.
+def test_new_points_add_up_to_100():
+    assert R.score_total(R.DEFAULTS["flexible"]["score"]) == 100
+    live, _ = R.load(ROOT / "config" / "rules.yaml")
+    assert R.score_total(live["flexible"]["score"]) == 100
+
+
+def test_member_and_active_buyer_steps():
+    def parts(**kw):
+        return dict(R.strength(lead(**kw), RULES)[1])
+    assert parts(member_months=48)["Buyer years on IndiaMART (3+ years)"] == 10
+    assert parts(member_months=14)["Buyer years on IndiaMART (1+ year)"] == 5
+    assert not any(k.startswith("Buyer years") for k in parts(member_months=6))
+    assert parts(buyer_requirements=348)["Requirements posted (10+ requirements)"] == 5
+    assert parts(buyer_requirements=4)["Requirements posted (3+ requirements)"] == 2.5
+    assert not any(k.startswith("Requirements posted") for k in parts(buyer_requirements=1))
+
+
+def test_value_steps():
+    v = lambda x: dict(R.strength(lead(order_value=x), RULES)[1])  # noqa: E731
+    assert v(60000)["Big order value (Rs 50,000+)"] == 25
+    assert v(25000)["Big order value (Rs 20,000+)"] == 18.8
+    assert v(1000)["Big order value (Rs 1,000+)"] == 2.5
+
+
+def test_old_member_1y_key_is_read_as_member():
+    rules = R.normalize({"flexible": {"score": {"member_1y": 7}}})
+    assert rules["flexible"]["score"]["member"] == 7 and "member_1y" not in rules["flexible"]["score"]
+    assert R.validate(rules) == []
+
+
+OTHER = R.normalize({**copy.deepcopy(RULES), "product": {**RULES["product"], "other_products": ["coated", "mask"]}})
+STRONG = dict(order_value=60000, quantity=100, member_months=48, buyer_requirements=20)
+
+
+def test_other_product_is_one_miss():
+    d = R.evaluate(lead(title="Nitrile Coated Safety Gloves", **STRONG), OTHER)
+    assert d.tier == "flex" and d.misses == ["other product: coated"]
+    weak = R.evaluate(lead(title="Nitrile Coated Safety Gloves", order_value=500), OTHER)
+    assert weak.tier == "reject"
+    assert R.evaluate(lead(title="Nitrile Gloves", **STRONG), OTHER).tier == "match"
+
+
+def test_other_product_rejected_when_flexible_off_or_strict():
+    off = copy.deepcopy(OTHER)
+    off["flexible"]["enabled"] = False
+    assert R.evaluate(lead(title="Nitrile Gloves and Face Mask", **STRONG), off).tier == "reject"
+    strict = copy.deepcopy(OTHER)
+    strict["flexible"]["bend"]["other_product"] = "strict"
+    d = R.evaluate(lead(title="Nitrile Gloves and Face Mask", **STRONG), strict)
+    assert d.tier == "reject" and d.reasons[-1] == "other product: mask"
+
+
+def test_excluded_place_bent_only_for_a_really_big_order():
+    big = R.evaluate(lead(city="Delhi", state="Delhi", order_value=120000, quantity=100,
+                          member_months=48, buyer_requirements=20), RULES)
+    assert big.tier == "flex" and big.misses[0].startswith("excluded location: Delhi")
+    mid = R.evaluate(lead(city="Delhi", state="Delhi", order_value=50000, quantity=100,
+                          member_months=48, buyer_requirements=20), RULES)
+    assert mid.tier == "reject" and mid.reasons[-1] == "excluded location: Delhi"
+    strict = copy.deepcopy(RULES)
+    strict["flexible"]["bend"]["location"] = "strict"
+    assert R.evaluate(lead(city="Delhi", state="Delhi", order_value=120000), strict).tier == "reject"
+    never = copy.deepcopy(RULES)
+    never["flexible"]["location_min_order_value"] = None
+    assert R.evaluate(lead(city="Delhi", state="Delhi", order_value=900000), never).tier == "reject"
+
+
+def test_new_keys_written_and_read_back(tmp_path):
+    rules = copy.deepcopy(OTHER)
+    rules["flexible"]["location_min_order_value"] = 150000
+    f = tmp_path / "rules.yaml"
+    f.write_text(config_io.render_rules(rules), encoding="utf-8")
+    back, errors = R.load(f)
+    assert errors == []
+    assert back["product"]["other_products"] == ["coated", "mask"]
+    assert back["flexible"]["location_min_order_value"] == 150000
+    assert back["flexible"]["bend"]["location"] == "anytime"
+
+
+# ---------------------------------------------------------------- category words, engagement (2026-12-25)
+def test_engagement_parsed_from_card_text_and_json():
+    from bot.parser import apply_json, parse_engagement
+    e = "Requirements: 83|Calls: 81|Replies: 7"
+    assert [parse_engagement(e, k) for k in ("Requirements", "Calls", "Replies")] == [83, 81, 7]
+    assert parse_engagement("Requirements: 5|Replies: 2", "Calls") is None  # some buyers show no Calls
+    ld = Lead(lead_id="1", title="t", text="")
+    apply_json(ld, {"eto_ofr_buyer_tot_unq_calls_cnt": "12", "eto_ofr_buyer_reply_cnt": 4})
+    assert (ld.buyer_calls, ld.buyer_replies) == (12, 4)
+
+
+def test_calls_and_replies_points_follow_levels():
+    rules = copy.deepcopy(RULES)
+    rules["flexible"]["score"].update({"buyer_calls": 10, "buyer_replies": 10})
+    parts = lambda **kw: dict(R.strength(lead(**kw), rules)[1])  # noqa: E731
+    p = parts(buyer_calls=81, buyer_replies=7)
+    assert p["Calls (engagement) (20+ calls)"] == 10 and p["Replies (engagement) (5+ replies)"] == 5
+    none = parts()  # no engagement row: no points, and not rejected
+    assert not any("engagement" in k for k in none)
+    assert R.evaluate(lead(), rules).tier == "match"
+
+
+def test_engagement_levels_validated_and_written(tmp_path):
+    bad = R.normalize({"flexible": {"calls_full": 5, "calls_half": 20}})
+    assert any("calls_half" in e for e in R.validate(bad))
+    rules = copy.deepcopy(RULES)
+    rules["flexible"]["replies_full"] = 50
+    f = tmp_path / "rules.yaml"
+    f.write_text(config_io.render_rules(rules), encoding="utf-8")
+    back, errors = R.load(f)
+    assert errors == [] and back["flexible"]["replies_full"] == 50
+
+
+CAT = R.normalize({**copy.deepcopy(RULES), "product": {**RULES["product"], "category_check": True,
+                                                       "category_include": ["nitrile"],
+                                                       "category_exclude": ["surgical"]}})
+
+
+def test_category_words_checked_in_category_only():
+    ok = lead(title="Nitrile Gloves", category="Disposable Gloves > Powder Free Nitrile Gloves")
+    assert R.evaluate(ok, CAT).tier == "match"
+    wrong = lead(title="Nitrile Gloves", category="Disposable Gloves > Examination Gloves")
+    d = R.evaluate(wrong, CAT)
+    assert d.tier == "reject" and d.reasons[-1].startswith("category has none of: nitrile")
+    excl = lead(title="Nitrile Gloves", category="Surgical Gloves > Nitrile Surgical Gloves")
+    assert R.evaluate(excl, CAT).reasons[-1] == "category word: surgical"
+    # title words do not count for the category check
+    assert R.evaluate(lead(title="Surgical Nitrile Gloves", category="Disposable Gloves > Nitrile Gloves"),
+                      CAT).tier == "match"
+
+
+def test_category_check_off_by_default_and_when_unticked():
+    off = copy.deepcopy(CAT)
+    off["product"]["category_check"] = False
+    wrong = lead(title="Nitrile Gloves", category="Surgical Gloves")
+    assert R.evaluate(wrong, off).tier == "match"
+    assert R.DEFAULTS["product"]["category_check"] is False
+
+
+def test_category_words_written_and_read_back(tmp_path):
+    f = tmp_path / "rules.yaml"
+    f.write_text(config_io.render_rules(CAT), encoding="utf-8")
+    back, errors = R.load(f)
+    assert errors == []
+    assert (back["product"]["category_check"], back["product"]["category_include"],
+            back["product"]["category_exclude"]) == (True, ["nitrile"], ["surgical"])

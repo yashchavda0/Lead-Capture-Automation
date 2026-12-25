@@ -23,6 +23,8 @@ CARD_SELECTOR = "[id^='BLCard'], .BuyLdC_cont"
 
 # Button on each card that purchases the lead (regex, case-insensitive).
 CONTACT_BUTTON_RE = r"contact\s*buyer\s*now"
+# A card that already says this when the bot reads it was bought by other sellers first.
+SOLD_OUT_CARD_RE = r"sold\s*out|already\s*consumed"
 
 # Tab that reloads the recent-leads list without a full page load.
 # Seen: <li class="SLC_imgc active">Recent</li> in the tab bar

@@ -56,12 +56,21 @@ product:
   # ...but not when the word is part of one of these phrases.
   # Example: [latex free] keeps "Latex Free Nitrile Gloves".
   reject_unless_part_of: {_v(P.get('reject_unless_part_of', []))}
+  # Words of a DIFFERENT product (e.g. coated, mask). Found = one missed
+  # check (see flexible.bend.other_product); a strong lead may still pass.
+  other_products: {_v(P.get('other_products', []))}
   # Where the words above are searched:
   #   title    = lead title ("Blue Nitrile Gloves")
   #   category = IndiaMART category ("Disposable Gloves > Examination Gloves")
   #   details  = requirement rows (Material, Powder Type, Colour, Buyer Filled Details...)
   # The buyer's own "Buys" / "Sells" lists are never searched.
   check_in: {_v(P['check_in'])}
+  # IndiaMART category check (only the category, e.g. "Disposable Gloves >
+  # Powder Free Nitrile Gloves"). Off unless category_check is true. Strict:
+  # no include word in the category, or any exclude word in it = rejected.
+  category_check: {_v(P.get('category_check', False))}
+  category_include: {_v(P.get('category_include', []))}    # e.g. [nitrile]   [] = any category
+  category_exclude: {_v(P.get('category_exclude', []))}    # e.g. [latex, surgical]
 
 quantity:
   # Allowed units when a quantity is shown. "box" also matches Boxes,
@@ -102,8 +111,8 @@ buyer:
 
 flexible:
   # Buy a STRONG lead even if it misses one or two of the checks below.
-  # Reject words, product words, excluded locations and the other buyer
-  # checks are never bent.
+  # Reject words, product words and the other buyer checks are never bent.
+  # An excluded place is bent only from location_min_order_value.
   enabled: {_v(F.get('enabled', False))}
   # For each check:  strict   = never bent
   #                  anytime  = a strong lead is bought at once
@@ -116,11 +125,23 @@ flexible:
     age: {_v(bend.get('age'))}              # max_age_minutes (never past age_never_above_minutes)
     quantity: {_v(bend.get('quantity'))}        # quantity min
     order_value: {_v(bend.get('order_value'))}     # order value min, or value not shown
+    other_product: {_v(bend.get('other_product'))}   # a word from product.other_products
+    location: {_v(bend.get('location'))}        # excluded / not-allowed place (only for a big order, below)
   max_misses: {_v(F.get('max_misses'))}                  # 1 or 2 checks may be missed
   min_score_one_miss: {_v(F.get('min_score_one_miss'))}          # strength needed when 1 check is missed
   min_score_two_misses: {_v(F.get('min_score_two_misses'))}        # strength needed when 2 checks are missed
   age_never_above_minutes: {_v(F.get('age_never_above_minutes'))}    # even a strong lead older than this is skipped
   slow_day_no_buy_hours: {_v(F.get('slow_day_no_buy_hours'))}        # "slow day" = nothing bought for this many hours
+  location_min_order_value: {_v(F.get('location_min_order_value'))}   # excluded place bent only from this order value (Rs)
+  # Engagement levels ("Requirements: N | Calls: N | Replies: N" on the card):
+  # full points from *_full, half from *_half. More is better. A buyer
+  # without the number gets 0 points for it, never a reject.
+  requirements_full: {_v(F.get('requirements_full'))}
+  requirements_half: {_v(F.get('requirements_half'))}
+  calls_full: {_v(F.get('calls_full'))}
+  calls_half: {_v(F.get('calls_half'))}
+  replies_full: {_v(F.get('replies_full'))}
+  replies_half: {_v(F.get('replies_half'))}
   # Strength points: what each signal is worth. Keep the total at 100, so
   # strength reads like a percentage (the settings page shows the total).
   score:
@@ -129,11 +150,14 @@ flexible:
     email: {_v(score.get('email'))}                 # email verified
     whatsapp: {_v(score.get('whatsapp'))}              # WhatsApp active
     fresh: {_v(score.get('fresh'))}                # full if 5 min old or less, 2/3 if 30 min, 1/3 if 2 h
-    value: {_v(score.get('value'))}                # full for Rs 10,000+, half for 5,000+, quarter for 1,000+
-    qty: {_v(score.get('qty'))}                  # full for 50+ box/pack, half for 10+
+    value: {_v(score.get('value'))}                # full Rs 50,000+, 3/4 20,000+, 1/2 10,000+, 1/4 5,000+, 1/10 1,000+
+    qty: {_v(score.get('qty'))}                  # half at the unit's minimum, full at 5 times it
     both_product_words: {_v(score.get('both_product_words'))}   # every product word appears (nitrile AND powder free)
     not_retail: {_v(score.get('not_retail'))}            # not marked retail lead or catalog view
-    member_1y: {_v(score.get('member_1y'))}             # buyer on IndiaMART 1 year or more
+    member: {_v(score.get('member'))}               # buyer on IndiaMART: full 3 years+, half 1 year+
+    active_buyer: {_v(score.get('active_buyer'))}          # engagement "Requirements" (levels above)
+    buyer_calls: {_v(score.get('buyer_calls'))}           # engagement "Calls" (levels above)
+    buyer_replies: {_v(score.get('buyer_replies'))}         # engagement "Replies" (levels above)
 """
 
 

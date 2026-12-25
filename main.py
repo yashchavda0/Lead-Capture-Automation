@@ -11,7 +11,11 @@
 from __future__ import annotations
 
 import argparse
+import atexit
+import json
 import logging
+import logging.handlers
+import queue
 import random
 import sys
 import time
@@ -21,7 +25,7 @@ from pathlib import Path
 import yaml
 from playwright.sync_api import sync_playwright
 
-from bot import browser, guard
+from bot import alerts, browser, guard
 from bot.capture import capture
 from bot.parser import LeadFeed, scan_cards
 from bot import rules as rules_mod
@@ -44,7 +48,18 @@ def setup_logging(settings: dict) -> None:
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
-    logging.basicConfig(level=logging.INFO, handlers=[fh, sh])
+    # Log lines go to a queue; a background thread writes them to the file and
+    # screen, so the buying never waits for the disk.
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    listener = logging.handlers.QueueListener(q, fh, sh, respect_handler_level=True)
+    listener.start()
+    atexit.register(listener.stop)  # writes the last lines on exit
+    qh = logging.handlers.QueueHandler(q)
+    qh.setFormatter(logging.Formatter("%(message)s"))  # the file/screen handlers add time and level
+    logging.basicConfig(level=logging.INFO, handlers=[qh], force=True)
+    guard.ALERTS_PATH = logs / alerts.FILE_NAME
+    # A fresh start runs the newest program and rules, so old restart alerts are done.
+    alerts.remove(guard.ALERTS_PATH, kinds={"restart"})
 
 
 def describe(ld) -> str:
@@ -191,10 +206,10 @@ class RulesFile:
                 # Not a typing mistake: the file uses settings this older running bot does not know.
                 log.error("rules.yaml uses settings this running bot does not know yet (it started before the "
                           "program was updated). The old rules stay active. %s", RESTART_HINT)
-                guard.alert("restart the bot to use the updated program")
+                guard.alert("restart the bot to use the updated program", kind="restart")
                 return
             log.error("rules.yaml NOT reloaded, old rules stay active. Problems: %s", "; ".join(errors))
-            guard.alert("rules.yaml has a mistake")
+            guard.alert("rules.yaml has a mistake", kind="rules")
             return
         self.rules = rules
         log.info("Rules reloaded from rules.yaml.")
@@ -263,6 +278,150 @@ def mode_message(dry_run: bool, forced: bool, cap: int) -> str:
     return f"LIVE: buys up to {cap} leads a day."
 
 
+def keep_sold_out_data(lead_id: str, data: dict | None, steps: dict, folder: Path | None = None) -> None:
+    """Save IndiaMART's raw data of a lead that was gone when clicked, to compare later
+    with bought leads (does any field show in advance that it is nearly used up?)."""
+    try:
+        folder = folder or ROOT / "recon"
+        folder.mkdir(parents=True, exist_ok=True)
+        out = {"lead_id": lead_id, "saved_at": datetime.now().isoformat(timespec="seconds"),
+               "timing": timing_line(lead_id, steps), "data": data}
+        (folder / f"sold_out_{lead_id}.json").write_text(
+            json.dumps(out, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    except Exception as e:
+        log.warning("Could not save sold-out data: %s", e)
+
+
+def log_decision(lead, d) -> None:
+    age = f"{lead.age_minutes:.0f}m" if lead.age_minutes is not None else "?"
+    log.info("%s %-45.45s | %s, %s | %s | %s | strength %g | %s", TIER_TAG[d.tier],
+             lead.title, lead.city, lead.state, age,
+             "verified-data" if lead.from_json else "card-only", d.strength, "; ".join(d.reasons))
+
+
+def timing_line(lead_id: str, steps: dict) -> str:
+    """'Timing 123: data arrived +0.0 s → on page +0.3 → ...' (steps: name -> time.time())."""
+    names = [("data", "data arrived"), ("on_page", "on page"), ("scanned", "read"), ("judged", "judged"),
+             ("click_start", "click start"), ("clicked", "clicked"), ("popup", "popup")]
+    have = [(label, steps[k]) for k, label in names if steps.get(k)]
+    if not have:
+        return f"Timing {lead_id}: no steps"
+    t0 = min(v for _, v in have)
+    return f"Timing {lead_id}: " + " → ".join(f"{label} +{v - t0:.1f} s" for label, v in have)
+
+
+def note_sold_out_on_arrival(store: Store, lead, rules: dict) -> None:
+    """A card that already said "Sold Out" when the bot first read it: other sellers
+    took it before it reached this list. Logged and saved once, never clicked."""
+    if store.is_seen(lead.lead_id) or store.seen_title_today(lead):
+        return  # seen before (e.g. while still buyable): nothing new
+    store.mark_seen(lead)
+    d = rules_mod.evaluate(lead, rules)
+    store.record_decision(lead, d)
+    age = f"{lead.age_minutes:.0f}m" if lead.age_minutes is not None else "?"
+    would = TIER_TAG[d.tier].strip() if d.tier != "reject" else "reject"
+    log.info("SOLD OUT before we saw it: %-45.45s | %s, %s | %s old | value %s | qty %s | would have been %s "
+             "(strength %g)", lead.title, lead.city, lead.state, age,
+             f"{lead.order_value:,.0f}" if lead.order_value else "?",
+             f"{lead.quantity:g} {lead.unit or ''}".strip() if lead.quantity is not None else "?",
+             would, d.strength)
+    if d.tier != "reject":
+        store.record_capture(lead, "sold_out_before_seen",
+                             f"already sold out when it reached the list ({age} old); would have been {would}",
+                             d.tier)
+
+
+def unread_lead(page, lead_id: str) -> None:
+    """The live watch saw this id on the page, but the scan did not read it as a lead."""
+    try:
+        text = page.evaluate(
+            r"""id => { const b = document.querySelector(`[data-lead-id="${id}"]`);
+                       const c = b && (b.closest("[id^='BLCard'], .BuyLdC_cont") || b.parentElement);
+                       return c ? (c.innerText || '').replace(/\s+/g, ' ').slice(0, 120) : '(gone)'; }""",
+            lead_id)
+    except Exception:
+        text = "(page not readable)"
+    log.warning("New lead %s on the page but not read: %s", lead_id, text)
+    try:
+        out = ROOT / "recon" / f"unread_{datetime.now():%Y%m%d_%H%M%S}_{lead_id}.html"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(page.content(), encoding="utf-8")
+    except Exception:
+        pass
+
+
+WAITING_MAX_SECONDS = 600  # a matched lead not tried yet is dropped after 10 min
+
+
+def drop_stale_waiting(waiting: dict, on_screen: set[str], now: float | None = None) -> None:
+    """Forget waiting leads that left the screen or waited too long."""
+    now = time.time() if now is None else now
+    for lid in [k for k, since in waiting.items() if k not in on_screen or now - since > WAITING_MAX_SECONDS]:
+        waiting.pop(lid, None)
+
+
+def buy_matches(page, store: Store, matches: list, cap: int, dry_run: bool, retry: dict, waiting: dict,
+                feed, steps_by_id: dict) -> tuple[bool, float]:
+    """Buy every matched lead of this check, one right after the other (brand-new first,
+    then strongest). Stops early only when credits run out (returns stop_bot=True) or a
+    click fails (the page may be odd); leads not tried then wait for the next check.
+    Returns (stop_bot, seconds spent buying)."""
+    spent = 0.0
+    queue_: list = []
+    seen_ids: set[str] = set()
+    for item in sorted(matches, key=buy_order):
+        if item[1].lead_id not in seen_ids:  # the same lead can come from retry and waiting
+            seen_ids.add(item[1].lead_id)
+            queue_.append(item)
+    for n, (_, lead, tier) in enumerate(queue_):
+        waiting.pop(lead.lead_id, None)
+        if store.already_attempted(lead.lead_id):
+            continue
+        if store.similar_attempted(lead):
+            log.info("Skip '%s' (%s): same title and city already tried in last 24 h", lead.title, lead.city)
+            store.record_capture(lead, "skipped_duplicate", "same title+city tried recently")
+            continue
+        if store.captures_today() >= cap:
+            log.info("Daily cap %d reached; not buying '%s'", cap, lead.title)
+            store.record_capture(lead, "skipped_cap", f"daily limit {cap} reached", tier)
+            continue
+        if dry_run:
+            store.record_capture(lead, "dry_run", "would buy", tier)
+            log.info("DRY-RUN would buy (%s): %s", tier, lead.title)
+            continue
+        t_buy = time.time()
+        steps = steps_by_id.setdefault(lead.lead_id, {})
+        status, detail = capture(page, lead, timing=steps)
+        spent += time.time() - t_buy
+        log.info(timing_line(lead.lead_id, steps))
+        if status == "not_clicked":
+            tries, give_up = next_retry(retry, lead.lead_id)
+            if give_up:
+                retry.pop(lead.lead_id, None)
+                store.record_capture(lead, "not_clicked", f"{detail} ({tries} tries)", tier)
+                log.warning('Gave up on "%s" after %d tries: %s. No credit was spent.', lead.title, tries, detail)
+                guard.alert("could not click Contact Buyer Now; see recon/click_failed_*.png")
+            else:
+                log.warning('Could not click "Contact Buyer Now" for %s (%s); will try again '
+                            "(try %d of 3). No credit was spent.", lead.title, detail, tries)
+            # The page may be in an odd state: rescan first. The other matched
+            # leads wait for the next check instead of being lost.
+            now = time.time()
+            for _, rest, _tier in queue_[n + 1:]:
+                waiting.setdefault(rest.lead_id, now)
+            return False, spent
+        retry.pop(lead.lead_id, None)
+        store.record_capture(lead, status, detail, tier)
+        if status == "sold_out":
+            keep_sold_out_data(lead.lead_id, feed.json_by_id.get(lead.lead_id), steps)
+        log.info("Capture result %s: %s (%s)", status.upper(), lead.title, detail)
+        if status == "no_credit":
+            guard.alert("No BuyLead credits left. Stopping.")
+            return True, spent
+        # Go on with the next matched lead: its button is found again by its own id.
+    return False, spent
+
+
 def buy_order(item: tuple) -> tuple:
     """Order to buy matched leads in: brand-new ones (5 min or less) first, as other
     sellers race for them; then the higher score."""
@@ -277,8 +436,12 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
     STARTED_CODE_STAMP = code_stamp()
     told_code_update = False
     retry: dict[str, int] = {}  # lead id -> failed clicks (no credit spent)
+    waiting: dict[str, float] = {}  # matched lead id -> since when, not tried yet
     store = Store(ROOT / settings.get("paths", {}).get("db", "data/leads.db"))
     pacer = guard.Pacer(settings)
+    clock = guard.ReadClock()  # when the list was last read: proves the bot is awake
+    pending_live: set[str] = set()  # ids the live watch saw; checked against the next scan
+    live_seen_at = 0.0  # when the live watch saw them
     settings_file = SettingsFile(ROOT / "config" / "settings.yaml", settings)
     cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
     stop_at = time.time() + minutes * 60 if minutes else None
@@ -293,6 +456,8 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
         first_pass = True
         checks = new_total = soft = hard = zero_streak = error_streak = 0
         next_status = time.time() + 300
+        dry_run = mode_now
+        slow_secs = (settings.get("backoff") or {}).get("slow_page_seconds", 8)
         try:
             # A False result is fine: the loop re-opens the list when it is not on it.
             browser.open_buyleads(page, settings)
@@ -302,39 +467,14 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
                         log.info("Time limit reached. checks=%d new leads=%d soft refresh=%d hard reload=%d",
                                  checks, new_total, soft, hard)
                         return
-                    if time.time() >= next_status:
-                        log.info("Status: checks=%d new leads=%d soft=%d hard=%d bought today=%d",
-                                 checks, new_total, soft, hard, store.captures_today())
-                        next_status = time.time() + 300
-                        if not told_code_update and code_updated_since_start():
-                            told_code_update = True
-                            log.warning("The bot program was updated at %s, after this bot started. "
-                                        "To use the update: %s",
-                                        datetime.fromtimestamp(code_stamp()).strftime("%H:%M"), RESTART_HINT)
-                            guard.alert("bot program updated; restart to use it")
-                    settings_file.reload_if_changed()
-                    rules_file.reload_if_changed()
-                    cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
-                    dry_run = force_dry_run or bool(settings.get("dry_run", True))
-                    if dry_run != mode_now:
-                        mode_now = dry_run
-                        log.info("Now " + mode_message(dry_run, force_dry_run, cap))
-                    slow_secs = (settings.get("backoff") or {}).get("slow_page_seconds", 8)
 
                     if not any_time and not guard.in_active_hours(settings):
                         log.info("Outside active hours; sleeping 5 min.")
                         time.sleep(300)
+                        clock.reset()
                         continue
 
                     t0 = time.time()
-                    state, why = guard.page_state(page)
-                    if state == "blocked":
-                        guard.wait_for_human(page, why)
-                        browser.open_buyleads(page, settings)
-                        pacer.start_backoff("recovered from block")
-                        continue
-                    if state == "warning":
-                        pacer.start_backoff(why)
                     if not browser.on_listing(page, settings):
                         # e.g. someone clicked "Expired leads" or a lead link in the window
                         log.warning("Not on the BuyLead list (URL %s); going back.", page.url)
@@ -343,15 +483,30 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
                         continue
 
                     try:
+                        feed.new_data.clear()
+                        scanned_at = time.time()
                         leads = feed.scan(page)
                     except Exception as e:
                         log.warning("Scan failed: %s", e)
+                        state, why = guard.page_state(page)  # e.g. logged out: stop for a person
+                        if state == "blocked":
+                            guard.wait_for_human(page, why)
+                            clock.reset()
+                            browser.open_buyleads(page, settings)
+                            continue
                         pacer.start_backoff("scan failed")
                         pacer.wait_between_checks()
                         browser.hard_reload(page, settings)
                         continue
 
                     error_streak = 0
+                    clock.read()
+                    pending_seen = set(pending_live)
+                    if pending_live:
+                        read_ids = {ld.lead_id for ld in leads}
+                        for lid in sorted(pending_live - read_ids):
+                            unread_lead(page, lid)
+                        pending_live = set()
                     known_ids = {ld.lead_id for ld in leads} | browser.lead_ids_on_page(page)
                     buy_secs = 0.0  # time spent buying is not "slow page"
                     if leads and first_pass:
@@ -373,29 +528,40 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
 
                     checks += 1
                     matches = []
+                    # Judge new leads in memory and buy first; saving them and the
+                    # "reject" log lines wait until after the buy (see finally below).
+                    judged: list = []      # (lead, decision) to save
+                    sold_cards: list = []  # cards already "Sold Out" when read
+                    steps_by_id: dict[str, dict] = {}
                     for lead in leads:
+                        if lead.sold_out_on_arrival:
+                            sold_cards.append(lead)
+                            continue
                         if not lead.lead_id.isdigit():
                             # No IndiaMART id (list half-drawn or layout changed). Never act on
                             # it: the same lead would come back later with its real id.
                             continue
                         if store.is_seen(lead.lead_id):
                             continue
-                        store.mark_seen(lead)
                         new_total += 1
                         d = rules_mod.evaluate(lead, rules_file.rules)
-                        store.record_decision(lead, d)
-                        age = f"{lead.age_minutes:.0f}m" if lead.age_minutes is not None else "?"
-                        log.info("%s %-45.45s | %s, %s | %s | %s | strength %g | %s", TIER_TAG[d.tier],
-                                 lead.title, lead.city, lead.state, age,
-                                 "verified-data" if lead.from_json else "card-only", d.strength,
-                                 "; ".join(d.reasons))
+                        judged.append((lead, d))
                         if d.match:
+                            log_decision(lead, d)  # matched: logged at once
                             matches.append((d.score, lead, d.tier))
+                            steps_by_id[lead.lead_id] = {
+                                "data": feed.arrived_at.get(lead.lead_id),
+                                "on_page": live_seen_at if lead.lead_id in pending_seen else None,
+                                "scanned": scanned_at, "judged": time.time()}
 
                     # Leads whose "Contact Buyer Now" could not be clicked: try again while
                     # they are on screen and still qualify (no credit was spent).
-                    for lead in leads:
-                        if lead.lead_id in retry and store.is_seen(lead.lead_id):
+                    # Also matched leads from an earlier check that were not tried yet
+                    # (e.g. the buy loop stopped after a failed click).
+                    buyable = [ld for ld in leads if not ld.sold_out_on_arrival]
+                    drop_stale_waiting(waiting, {ld.lead_id for ld in buyable})
+                    for lead in buyable:
+                        if (lead.lead_id in retry or lead.lead_id in waiting) and store.is_seen(lead.lead_id):
                             d = rules_mod.evaluate(lead, rules_file.rules)
                             if d.match:
                                 matches.append((d.score, lead, d.tier))
@@ -409,60 +575,76 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
                                            store.last_capture_at(include_dry_run=dry_run),
                                            work_start_today(settings, now), fx.get("slow_day_no_buy_hours", 3)):
                             held = store.held_leads_today()
-                            if held and (pick := pick_backup(leads, held, rules_file.rules)):
+                            if held and (pick := pick_backup(buyable, held, rules_file.rules)):
                                 lead, d = pick
                                 log.info("SLOW DAY: buying backup lead %s (strength %g)", lead.title, d.strength)
                                 matches.append((d.score, lead, "backup"))
 
-                    for _, lead, tier in sorted(matches, key=buy_order):
-                        if store.already_attempted(lead.lead_id):
-                            continue
-                        if store.similar_attempted(lead):
-                            log.info("Skip '%s' (%s): same title and city already tried in last 24 h",
-                                     lead.title, lead.city)
-                            store.record_capture(lead, "skipped_duplicate", "same title+city tried recently")
-                            continue
-                        if store.captures_today() >= cap:
-                            log.info("Daily cap %d reached; not buying '%s'", cap, lead.title)
-                            store.record_capture(lead, "skipped_cap", f"daily limit {cap} reached", tier)
-                            continue
-                        if dry_run:
-                            store.record_capture(lead, "dry_run", "would buy", tier)
-                            log.info("DRY-RUN would buy (%s): %s", tier, lead.title)
-                            continue
-                        t_buy = time.time()
-                        status, detail = capture(page, lead)
-                        buy_secs += time.time() - t_buy
-                        if status == "not_clicked":
-                            tries, give_up = next_retry(retry, lead.lead_id)
-                            if give_up:
-                                retry.pop(lead.lead_id, None)
-                                store.record_capture(lead, "not_clicked", f"{detail} ({tries} tries)", tier)
-                                log.warning('Gave up on "%s" after %d tries: %s. No credit was spent.',
-                                            lead.title, tries, detail)
-                                guard.alert("could not click Contact Buyer Now; see recon/click_failed_*.png")
-                            else:
-                                log.warning('Could not click "Contact Buyer Now" for %s (%s); will try again '
-                                            "(try %d of 3). No credit was spent.", lead.title, detail, tries)
-                            break  # the page may be in a strange state; rescan first
-                        retry.pop(lead.lead_id, None)
-                        store.record_capture(lead, status, detail, tier)
-                        log.info("Capture result %s: %s (%s)", status.upper(), lead.title, detail)
-                        if status == "no_credit":
-                            guard.alert("No BuyLead credits left. Stopping.")
+                    try:
+                        stop_bot, spent = buy_matches(page, store, matches, cap, dry_run, retry, waiting,
+                                                      feed, steps_by_id)
+                        buy_secs += spent
+                        if stop_bot:
                             return
-                        # Page may have changed after a purchase; rescan next round.
-                        break
+                    finally:
+                        # Now the bookkeeping: one commit for the whole check.
+                        store.save_batch(judged)
+                        for lead, d in judged:
+                            if not d.match:
+                                log_decision(lead, d)
+                        for lead in sold_cards:
+                            note_sold_out_on_arrival(store, lead, rules_file.rules)
 
                     check_secs = time.time() - t0 - buy_secs
                     if check_secs > slow_secs:
                         pacer.start_backoff(f"slow check ({check_secs:.1f}s)")
 
+                    # Housekeeping after reading and buying, so a new lead is read at once
+                    # after a refresh. A login/captcha page has no buy buttons, so nothing
+                    # can be bought before this check stops the bot for a person.
+                    if time.time() >= next_status:
+                        log.info("Status: checks=%d new leads=%d soft=%d hard=%d bought today=%d | "
+                                 "longest gap between list reads %.0f s, breaks %.0f s (watched)",
+                                 checks, new_total, soft, hard, store.captures_today(),
+                                 clock.take_max_gap(), pacer.break_secs)
+                        pacer.break_secs = 0.0
+                        next_status = time.time() + 300
+                        if not told_code_update and code_updated_since_start():
+                            told_code_update = True
+                            log.warning("The bot program was updated at %s, after this bot started. "
+                                        "To use the update: %s",
+                                        datetime.fromtimestamp(code_stamp()).strftime("%H:%M"), RESTART_HINT)
+                            guard.alert("bot program updated; restart to use it", kind="restart")
+                    settings_file.reload_if_changed()
+                    rules_file.reload_if_changed()
+                    cap = int(rules_file.rules["lead"]["daily_capture_cap"] or 0)
+                    dry_run = force_dry_run or bool(settings.get("dry_run", True))
+                    if dry_run != mode_now:
+                        mode_now = dry_run
+                        log.info("Now " + mode_message(dry_run, force_dry_run, cap))
+                    slow_secs = (settings.get("backoff") or {}).get("slow_page_seconds", 8)
+                    state, why = guard.page_state(page)
+                    if state == "blocked":
+                        guard.wait_for_human(page, why)
+                        clock.reset()
+                        browser.open_buyleads(page, settings)
+                        pacer.start_backoff("recovered from block")
+                        continue
+                    if state == "warning":
+                        pacer.start_backoff(why)
+                    if random.random() < 0.15:
+                        browser.idle_motion(page)
+
                     # Wait, but keep reading the open list: IndiaMART adds new leads to it
                     # by itself, so a new lead is seen within about 1 s, also during a break.
-                    if pacer.wait_between_checks(watch=lambda s: browser.watch_for_new(page, known_ids, s)):
-                        log.info("New lead seen live (%s)",
-                                 "during break" if pacer.in_break() else "between checks")
+                    new_ids = pacer.wait_between_checks(
+                        watch=lambda s: browser.watch_for_new(page, known_ids, s, on_read=clock.read,
+                                                             wake=feed.new_data))
+                    if new_ids:
+                        pending_live = set(new_ids)
+                        live_seen_at = time.time()
+                        log.info("New lead seen live (%s): %s",
+                                 "during break" if pacer.in_break() else "between checks", ", ".join(sorted(new_ids)))
                         continue  # check it now; the list is already new, no refresh needed
                     if pacer.reload_due():
                         browser.hard_reload(page, settings)
@@ -470,8 +652,6 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
                     elif browser.soft_refresh(page):
                         soft += 1
                     # else: no refresh control; the page's own live updates are used.
-                    if random.random() < 0.15:
-                        browser.idle_motion(page)
                 except KeyboardInterrupt:
                     raise
                 except Exception as e:

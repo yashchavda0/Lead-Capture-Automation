@@ -94,8 +94,7 @@ def _click_buy_button(page: Page, btn) -> str | None:
     why = ""
     for attempt in (1, 2):
         try:
-            btn.scroll_into_view_if_needed(timeout=5000)
-            btn.click(timeout=5000)
+            btn.click(timeout=3000)  # scrolls it into view itself; a real mouse click
             return None
         except Exception as e:
             why = _first_line(e)
@@ -116,11 +115,13 @@ def _click_buy_button(page: Page, btn) -> str | None:
     return why or "click failed"
 
 
-def capture(page: Page, lead: Lead, snap: Snap | None = None) -> tuple[str, str]:
+def capture(page: Page, lead: Lead, snap: Snap | None = None,
+            timing: dict | None = None) -> tuple[str, str]:
     """Never raises. Returns (status, detail). status:
-    captured | failed | sold_out | no_credit | not_clicked (no credit spent; may be retried)."""
+    captured | failed | sold_out | no_credit | not_clicked (no credit spent; may be retried).
+    `timing` (optional) gets time.time() of: click_start, clicked, popup."""
     try:
-        return _capture(page, lead, snap)
+        return _capture(page, lead, snap, timing if timing is not None else {})
     except Exception as e:
         if "target closed" in str(e).lower() or "has been closed" in str(e).lower():
             raise  # Chrome window closed: the main loop stops the bot
@@ -128,7 +129,19 @@ def capture(page: Page, lead: Lead, snap: Snap | None = None) -> tuple[str, str]
         return "failed", f"error during the buy: {_first_line(e)}; check Lead Manager by hand"
 
 
-def _capture(page: Page, lead: Lead, snap: Snap | None = None) -> tuple[str, str]:
+# One page call before the click: find the lead's button by IndiaMART's id, put it
+# in view, and return the page text (to spot the popup afterwards).
+_PRE_CLICK_JS = r"""([id, btnPattern]) => {
+  const re = new RegExp(btnPattern, 'i');
+  const b = [...document.querySelectorAll(`button[data-lead-id="${id}"]`)]
+    .find(x => re.test(x.innerText || x.textContent || ''));
+  if (!b) return null;
+  b.scrollIntoView({block: 'center'});
+  return document.body.innerText || '';
+}"""
+
+
+def _capture(page: Page, lead: Lead, snap: Snap | None, timing: dict) -> tuple[str, str]:
     """Returns (status, detail). status: captured | failed | sold_out | no_credit | not_clicked.
 
     `snap(step, page)` is called at each step (before, after_click, after_confirm,
@@ -146,42 +159,32 @@ def _capture(page: Page, lead: Lead, snap: Snap | None = None) -> tuple[str, str
     # when a new lead arrives (exactly when the bot wants to buy it); a mark set by
     # the scan is lost then, but the lead id stays on the button. Playwright looks
     # the button up again on every action, so a redraw in between does not matter.
+    # The id is IndiaMART's own, so no card-text check is needed (it cost up to 3 s).
     btn = _buy_button(page, lead)
-    found = False
+    before = None
     end = time.time() + 4
     while time.time() < end:  # the list may be half-way through a redraw
         try:
-            if btn.count():
-                found = True
-                break
+            if lead.lead_id.isdigit():
+                before = page.evaluate(_PRE_CLICK_JS, [lead.lead_id, S.CONTACT_BUTTON_RE])
+            elif btn.count():
+                before = _body(page)
         except Exception:
-            pass
-        time.sleep(0.3)
-    if not found:
+            before = None
+        if before is not None:
+            break
+        time.sleep(0.2)
+    if before is None:
         return "not_clicked", "lead no longer on the list (list was redrawn); nothing bought"
-
-    # Make sure the card around that button is the same lead.
-    card = page.locator(S.CARD_SELECTOR).filter(has=btn).last
-    try:
-        if lead.title and lead.title[:30] not in card.inner_text(timeout=3000):
-            return "not_clicked", "card text changed before click; nothing bought"
-    except Exception:
-        pass  # card wrapper not found: the button's lead id already identifies the lead
-
-    before = _body(page)
     phones_before = set(_PHONE_RE.findall(before))
     pages_before = len(page.context.pages)
-
-    try:
-        btn.scroll_into_view_if_needed(timeout=5000)
-    except Exception:
-        pass  # _click_buy_button tries again and reports
     shot("before", page)
     if lead.age_minutes is None or lead.age_minutes >= 2:
         human_pause(0.3, 0.9)  # a brand-new lead is clicked at once: other sellers race for it
+    timing["click_start"] = time.time()
     if why := _click_buy_button(page, btn):
         return "not_clicked", f"could not click Contact Buyer Now: {why}"
-    clicked_at_click = time.time()
+    clicked_at_click = timing["clicked"] = time.time()
     log.info("Clicked Contact Buyer Now: %s", lead.title)
     # Wait for the popup: the reply box or a known message (at most 3 s).
     newest = page.context.pages[-1]
@@ -191,6 +194,7 @@ def _capture(page: Page, lead: Lead, snap: Snap | None = None) -> tuple[str, str
         if _send_reply_visible(newest) or _known_outcome(_body(newest), before):
             break
         time.sleep(0.2)
+    timing["popup"] = time.time()
     now_text = _body(newest)
     log.info("After click, new text on screen: %s", _new_text(before, now_text) or "(none)")
     shot("after_click", newest)

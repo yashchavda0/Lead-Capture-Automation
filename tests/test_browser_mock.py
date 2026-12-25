@@ -364,7 +364,7 @@ def test_watch_sees_new_lead_within_about_a_second(page):
     requests = []
     page.on("request", lambda r: requests.append(r.url))
     t0 = _t.time()
-    assert B.watch_for_new(page, known, 10) is True
+    assert B.watch_for_new(page, known, 10) == {"222"}
     took = _t.time() - t0
     assert 1.5 < took < 3.6, took
     assert requests == []  # only read the page: no loads
@@ -375,5 +375,106 @@ def test_watch_without_new_lead_waits_full_time(page):
     from bot import browser as B
     page.set_content(MOCK_LIVE)
     t0 = _t.time()
-    assert B.watch_for_new(page, B.lead_ids_on_page(page), 2.5) is False
+    assert B.watch_for_new(page, B.lead_ids_on_page(page), 2.5) == set()
     assert _t.time() - t0 >= 2.4
+
+
+# A card that already says "Sold Out!" when the bot reads it (no Contact button).
+MOCK_SOLD_CARD = """
+<html><body><div id="list">
+  <div class="BuyLdC_cont" id="BLCard1"><span class="SLC_f18">Fresh Nitrile Gloves</span><p>1 min ago</p>
+    <button data-lead-id="301">Contact Buyer Now</button></div>
+  <div class="BuyLdC_cont" id="BLCard2"><span class="SLC_f18">Nitrile Examination Gloves</span>
+    <p>23 mins ago</p><div class="SLC_soldout">Sold Out!</div></div>
+</div>
+<script>window.__BL_DATA__ = {response: {DisplayList: [
+  {ETO_OFR_ID: 302, ETO_OFR_TITLE: "Nitrile Examination Gloves", GLUSR_CITY: "Bulandshahr",
+   GLUSR_STATE: "Uttar Pradesh", ETO_OFR_BUYER_IS_GST_VERF: 1}]}};</script>
+</body></html>
+"""
+
+
+def test_sold_out_card_is_read_with_its_id_and_never_clickable(page):
+    page.set_content(MOCK_SOLD_CARD)
+    leads = scan_cards(page)
+    assert [ld.title for ld in leads] == ["Fresh Nitrile Gloves", "Nitrile Examination Gloves"]
+    fresh, sold = leads
+    assert not fresh.sold_out_on_arrival and fresh.lead_id == "301"
+    assert sold.sold_out_on_arrival and sold.idx is None
+    assert sold.lead_id == "302" and sold.city == "Bulandshahr" and sold.gst  # id and data from __BL_DATA__
+    assert sold.age_minutes == 23
+
+
+def test_watch_returns_the_new_ids(page):
+    from bot import browser as B
+    page.set_content(MOCK_LIVE)
+    known = B.lead_ids_on_page(page)
+    page.evaluate("setTimeout(addLead, 500)")
+    reads = []
+    assert B.watch_for_new(page, known, 5, on_read=lambda: reads.append(1)) == {"222"}
+    assert reads
+
+
+def test_click_happens_within_a_second_and_timing_is_recorded(page):
+    page.set_content(MOCK_REAL.replace("2 mins ago", "few seconds ago"))
+    lead = scan_cards(page)[0]
+    steps = {}
+    import time as _t
+    t0 = _t.time()
+    status, detail = capture(page, lead, timing=steps)
+    assert status == "captured", detail
+    assert steps["click_start"] - t0 < 1.0, steps["click_start"] - t0
+    assert t0 <= steps["click_start"] <= steps["clicked"] <= steps["popup"]
+
+
+def test_button_outside_a_card_wrapper_costs_no_extra_time(page):
+    # No .BuyLdC_cont around the button: the old card-text check waited 3 s here.
+    html = MOCK_REAL.replace('<div class="BuyLdC_cont" id="BLCard1">', '<div>')
+    page.set_content(html.replace("2 mins ago", "few seconds ago"))
+    from bot.parser import Lead
+    lead = Lead(lead_id="156623422263", title="Kimtech Purple Powder Free Nitrile", text="", age_minutes=0)
+    steps = {}
+    import time as _t
+    t0 = _t.time()
+    status, detail = capture(page, lead, timing=steps)
+    assert status == "captured", detail
+    assert steps["click_start"] - t0 < 1.0
+
+
+def test_network_data_wakes_the_wait_at_once(page):
+    import time as _t
+    from bot import browser as B
+    from bot.parser import LeadFeed
+    page.route("https://seller.indiamart.com/fake_list", lambda route: route.fulfill(
+        status=200, content_type="application/json", headers={"Access-Control-Allow-Origin": "*"},
+        body='{"response": {"DisplayList": [{"ETO_OFR_ID": 999, "ETO_OFR_TITLE": "New"}]}}'))
+    page.set_content("<html><body>list</body></html>")
+    feed = LeadFeed(page)
+    page.evaluate("setTimeout(() => fetch('https://seller.indiamart.com/fake_list'), 300)")
+    t0 = _t.time()
+    B._nap(page, 5, wake=feed.new_data)
+    took = _t.time() - t0
+    assert took < 1.5, took  # without the wake it would wait the full 5 s
+    assert "999" in feed.json_by_id and "999" in feed.arrived_at
+
+
+MOCK_TAB = """
+<html><body><ul><li class="SLC_imgc">Recent</li></ul><div id="list"></div><script>
+  document.querySelector('li.SLC_imgc').onclick = () => {
+    document.getElementById('list').innerHTML = '';
+    setTimeout(() => { document.getElementById('list').innerHTML =
+      '<div class="BuyLdC_cont"><span class="SLC_f18">A</span><button data-lead-id="1">Contact Buyer Now</button></div>' +
+      '<div class="BuyLdC_cont"><span class="SLC_f18">B</span><p>Sold Out!</p></div>'; }, 200);
+  };
+</script></body></html>
+"""
+
+
+def test_soft_refresh_ready_soon_after_list_is_drawn(page):
+    import time as _t
+    from bot import browser as B
+    page.set_content(MOCK_TAB)
+    t0 = _t.time()
+    assert B.soft_refresh(page) is True
+    took = _t.time() - t0
+    assert took < 0.8, took  # drawn after 0.2 s; checked every 0.1 s (was 0.7 s), sold-out card is fine

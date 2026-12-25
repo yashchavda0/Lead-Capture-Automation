@@ -23,7 +23,7 @@ def test_recheck_prints_decisions(tmp_path, monkeypatch, capsys):
     db = tmp_path / "leads.db"
     store = Store(db)
     store.mark_seen(Lead(lead_id="1", title="Blue Nitrile Gloves", text="", category="Gloves",
-                         quantity=20, unit="box", order_value=2000, gst=True, age_minutes=3))
+                         quantity=20, unit="box", order_value=20000, gst=True, age_minutes=3))
     store.mark_seen(Lead(lead_id="2", title="Latex Gloves", text="", category="Gloves", gst=True))
     monkeypatch.setattr(main, "load_yaml", lambda name: {"paths": {"db": str(db)}})
     main.recheck()
@@ -34,7 +34,7 @@ def test_recheck_prints_decisions(tmp_path, monkeypatch, capsys):
 
 
 def test_reload_and_bad_edit(tmp_path, monkeypatch):
-    monkeypatch.setattr(main.guard, "alert", lambda msg: None)
+    monkeypatch.setattr(main.guard, "alert", lambda msg, kind="chrome": None)
     f = tmp_path / "rules.yaml"
     shutil.copy(ROOT / "tests" / "fixtures" / "rules_2026-12-22.yaml", f)
     rf = main.RulesFile(f)
@@ -52,7 +52,7 @@ def test_reload_and_bad_edit(tmp_path, monkeypatch):
 
 def _bad_reload(tmp_path, monkeypatch, caplog, started: float, now: float):
     alerts = []
-    monkeypatch.setattr(main.guard, "alert", alerts.append)
+    monkeypatch.setattr(main.guard, "alert", lambda msg, kind="chrome": alerts.append((msg, kind)))
     monkeypatch.setattr(main, "STARTED_CODE_STAMP", started)
     monkeypatch.setattr(main, "code_stamp", lambda: now)
     f = tmp_path / "rules.yaml"
@@ -68,13 +68,13 @@ def _bad_reload(tmp_path, monkeypatch, caplog, started: float, now: float):
 def test_reload_error_after_program_update_says_restart(tmp_path, monkeypatch, caplog):
     text, alerts = _bad_reload(tmp_path, monkeypatch, caplog, started=100.0, now=200.0)
     assert "Restart the bot" in text and "NOT reloaded" not in text
-    assert alerts == ["restart the bot to use the updated program"]
+    assert alerts == [("restart the bot to use the updated program", "restart")]
 
 
 def test_reload_error_without_update_is_a_mistake(tmp_path, monkeypatch, caplog):
     text, alerts = _bad_reload(tmp_path, monkeypatch, caplog, started=200.0, now=200.0)
     assert "NOT reloaded" in text and "new_section_from_newer_program" in text
-    assert alerts == ["rules.yaml has a mistake"]
+    assert alerts == [("rules.yaml has a mistake", "rules")]
 
 
 def test_code_stamp_is_latest_program_file():

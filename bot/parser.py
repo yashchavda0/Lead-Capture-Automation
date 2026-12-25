@@ -16,6 +16,8 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 
 from . import selectors as S
@@ -25,8 +27,9 @@ log = logging.getLogger("bot.parser")
 # Runs in the page. Marks each card/button with data-imbot-* so capture.py can
 # click the right one, and returns structured fields per card.
 SCAN_JS = r"""
-([cardSel, btnPattern]) => {
+([cardSel, btnPattern, soldPattern]) => {
   const re = new RegExp(btnPattern, 'i');
+  const soldRe = new RegExp(soldPattern, 'i');
   const txt = el => (el ? (el.innerText || el.textContent || '').trim() : '');
   const buttons = [...document.querySelectorAll('button, a, div[role=button]')]
     .filter(el => re.test(txt(el)) && el.offsetParent !== null);
@@ -40,6 +43,21 @@ SCAN_JS = r"""
     }
     card.setAttribute('data-imbot-idx', String(idx));
     btn.setAttribute('data-imbot-btn', String(idx));
+    out.push(read(card, idx, btn.getAttribute('data-lead-id') || card.getAttribute('data-lead-id') || '', false));
+  });
+  // Cards without a "Contact Buyer Now" button that say "Sold Out": other sellers
+  // took the lead before this list showed it. Read them too (never clicked).
+  [...document.querySelectorAll(cardSel)].forEach(card => {
+    if (card.hasAttribute('data-imbot-idx')) return;
+    if (card.parentElement && card.parentElement.closest(cardSel)) return;  // inner part of a card
+    if ([...card.querySelectorAll('[data-imbot-idx]')].length) return;
+    if (!soldRe.test(txt(card))) return;
+    const idEl = card.querySelector('[data-lead-id]');
+    out.push(read(card, null, (idEl && idEl.getAttribute('data-lead-id')) || card.getAttribute('data-lead-id') || '', true));
+  });
+  return out;
+
+  function read(card, idx, leadId, soldOut) {
     const rows = [];
     card.querySelectorAll('li').forEach(li => {
       const label = li.querySelector('span');
@@ -53,9 +71,10 @@ SCAN_JS = r"""
       .map(s => (s.firstChild && s.firstChild.textContent || '').trim()).filter(Boolean);
     const crumbs = [...card.querySelectorAll('#breadcrum_pmcat_div span[title]')].map(s => s.getAttribute('title'));
     const title = card.querySelector('span.SLC_f18');
-    out.push({
+    return {
       idx,
-      lead_id: btn.getAttribute('data-lead-id') || card.getAttribute('data-lead-id') || '',
+      lead_id: leadId,
+      sold_out: soldOut,
       card_id: card.id || '',
       title: txt(title),
       location: loc,
@@ -63,9 +82,8 @@ SCAN_JS = r"""
       rows,
       tips,
       text: txt(card),
-    });
-  });
-  return out;
+    };
+  }
 }
 """
 
@@ -109,6 +127,10 @@ class Lead:
     business_type: str = ""
     member_since: str = ""
     member_months: float | None = None
+    buyer_requirements: int | None = None  # Engagement "Requirements": requirements the buyer posted
+    buyer_calls: int | None = None         # Engagement "Calls"
+    buyer_replies: int | None = None       # Engagement "Replies"
+    sold_out_on_arrival: bool = False  # card already said "Sold Out" (no Contact button) when read
     retail_hint: bool = False      # "This might be a retail lead"
     catalog_hint: bool = False     # "This might just be a catalog view"
     idx: int | None = None         # position on the current page, for clicking
@@ -210,10 +232,25 @@ def parse_card(raw: dict) -> Lead:
         retail_hint=bool(re.search(r"might be a retail lead", text, re.I)),
         catalog_hint=bool(re.search(r"catalog view", text, re.I)),
         idx=raw.get("idx"),
+        sold_out_on_arrival=bool(raw.get("sold_out")),
     )
     lead.member_months = parse_member_months(lead.member_since)
+    lead.buyer_requirements = parse_requirements(buyer.get("Engagement", ""))
+    lead.buyer_calls = parse_engagement(buyer.get("Engagement", ""), "Calls")
+    lead.buyer_replies = parse_engagement(buyer.get("Engagement", ""), "Replies")
     lead.lead_text = " | ".join([title, category] + [f"{k}: {v}" for k, v in fields.items()])
     return lead
+
+
+def parse_engagement(engagement: str, name: str) -> int | None:
+    """'Requirements: 348|Calls: 6050|Replies: 24925', 'Calls' -> 6050. None when not shown."""
+    m = re.search(rf"{name}\s*:\s*([\d,]+)", engagement or "", re.I)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def parse_requirements(engagement: str) -> int | None:
+    """'Requirements: 348|Calls: 6050|Replies: 24925' -> 348."""
+    return parse_engagement(engagement, "Requirements")
 
 
 def apply_json(lead: Lead, j: dict) -> None:
@@ -229,6 +266,14 @@ def apply_json(lead: Lead, j: dict) -> None:
     if j.get("GLUSR_USR_MEMBERSINCE"):
         lead.member_since = j["GLUSR_USR_MEMBERSINCE"]
         lead.member_months = parse_member_months(lead.member_since)
+    for key, attr in (("eto_ofr_buyer_tot_requirement", "buyer_requirements"),
+                      ("eto_ofr_buyer_tot_unq_calls_cnt", "buyer_calls"),
+                      ("eto_ofr_buyer_reply_cnt", "buyer_replies")):
+        try:
+            if j.get(key) not in (None, "") and getattr(lead, attr) is None:
+                setattr(lead, attr, int(str(j[key]).replace(",", "")))
+        except ValueError:
+            pass
     if lead.order_value is None and j.get("ETO_OFR_APPROX_ORDER_VALUE"):
         lead.order_value = parse_money(j["ETO_OFR_APPROX_ORDER_VALUE"])
     extra = j.get("ETO_OFR_ADDITIONAL_DETAILS")
@@ -251,6 +296,9 @@ class LeadFeed:
     def __init__(self, page=None):
         self.json_by_id: dict[str, dict] = {}
         self._warned: set[str] = set()
+        # Set when the page loads data with a lead id not known yet: wakes the watch at once.
+        self.new_data = threading.Event()
+        self.arrived_at: dict[str, float] = {}  # lead id -> when its data first arrived
         if page is not None:
             page.on("response", self._on_response)
 
@@ -270,7 +318,11 @@ class LeadFeed:
     def add(self, items) -> None:
         for j in items or []:
             if isinstance(j, dict) and j.get("ETO_OFR_ID"):
-                self.json_by_id[str(j["ETO_OFR_ID"])] = j
+                lid = str(j["ETO_OFR_ID"])
+                if lid not in self.json_by_id:
+                    self.arrived_at[lid] = time.time()
+                    self.new_data.set()
+                self.json_by_id[lid] = j
 
     def add_from_text(self, body: str) -> None:
         i = body.find('"DisplayList":')
@@ -287,10 +339,16 @@ class LeadFeed:
             self.add(page.evaluate(READ_JSON_JS))
         except Exception:
             pass
-        raw = page.evaluate(SCAN_JS, [S.CARD_SELECTOR, S.CONTACT_BUTTON_RE])
+        raw = page.evaluate(SCAN_JS, [S.CARD_SELECTOR, S.CONTACT_BUTTON_RE, S.SOLD_OUT_CARD_RE])
         leads = []
         for r in raw:
             lead = parse_card(r)
+            if lead.sold_out_on_arrival and not lead.lead_id.isdigit():
+                # No id on a sold-out card: take it from IndiaMART's data by title.
+                same = [i for i, j in self.json_by_id.items()
+                        if (j.get("ETO_OFR_TITLE") or "").strip().lower() == lead.title.strip().lower()]
+                if len(same) == 1:
+                    lead.lead_id = same[0]
             if lead.lead_id in self.json_by_id:
                 apply_json(lead, self.json_by_id[lead.lead_id])
             elif lead.lead_id not in self._warned:
