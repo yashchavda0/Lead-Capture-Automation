@@ -7,6 +7,10 @@
   python main.py --buy-one   pick one lead on screen and really buy it (test the purchase flow)
   python main.py             run; buys only when "Test mode" is off in the settings page
                              (dry_run: false in config/settings.yaml)
+
+  Add --account NAME to any of these to run a second IndiaMART account on the same PC
+  (its own Chrome window, login, database and logs under accounts/NAME). Both copies
+  use the same rules and never buy the same lead.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import logging
 import logging.handlers
 import queue
 import random
+import re
 import sys
 import time
 from datetime import datetime
@@ -26,13 +31,50 @@ import yaml
 from playwright.sync_api import sync_playwright
 
 from bot import alerts, browser, guard
+from bot import capture as capture_mod
 from bot.capture import capture
+from bot.claims import Claims
 from bot.parser import LeadFeed, scan_cards
 from bot import rules as rules_mod
 from bot.store import Store
 
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("bot")
+
+# Which IndiaMART account this copy runs (--account). "main" keeps the original paths.
+ACCOUNT = "main"
+RECON_DIR = ROOT / "recon"
+
+
+def account_settings(settings: dict, account: str) -> dict:
+    """Point the Chrome profile, database, logs and snapshots at this account's own folders."""
+    if account == "main":
+        return settings
+    base = f"accounts/{account}"
+    settings.setdefault("browser", {})["profile_dir"] = f"{base}/chrome_profile"
+    settings["paths"] = {**(settings.get("paths") or {}), "db": f"{base}/leads.db",
+                         "logs": f"{base}/logs", "recon": f"{base}/recon"}
+    return settings
+
+
+def load_settings() -> dict:
+    return account_settings(load_yaml("settings.yaml"), ACCOUNT)
+
+
+def claims_for(dry_run: bool) -> Claims:
+    """Claims shared by every account on this PC. Test mode has its own folder."""
+    return Claims(ROOT / "data" / ("claims_test" if dry_run else "claims"), ACCOUNT)
+
+
+def launch_browser(pw, settings: dict):
+    try:
+        return browser.launch(pw, settings, ROOT)
+    except Exception as e:
+        text = str(e)
+        if "ProcessSingleton" in text or "in use" in text or "exitCode=21" in text:
+            raise SystemExit(f"Account '{ACCOUNT}' is already open in another Chrome window "
+                             "(another copy of the bot, or --recon). Close that one first.") from e
+        raise
 
 
 def load_yaml(name: str) -> dict:
@@ -43,7 +85,8 @@ def load_yaml(name: str) -> dict:
 def setup_logging(settings: dict) -> None:
     logs = ROOT / settings.get("paths", {}).get("logs", "logs")
     logs.mkdir(parents=True, exist_ok=True)
-    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
+    who = "" if ACCOUNT == "main" else f"[{ACCOUNT}] "
+    fmt = logging.Formatter(f"%(asctime)s %(levelname)-7s {who}%(name)s: %(message)s", "%H:%M:%S")
     fh = logging.FileHandler(logs / f"bot_{datetime.now():%Y%m%d}.log", encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
@@ -102,7 +145,7 @@ def recon(settings: dict) -> None:
     out = ROOT / settings.get("paths", {}).get("recon", "recon")
     out.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
-        ctx, page = browser.launch(pw, settings, ROOT)
+        ctx, page = launch_browser(pw, settings)
         browser.open_buyleads(page, settings)
         print("\nLog in if asked, then open the BuyLead listing in the Chrome window.")
         print("Press Enter to save a snapshot (do it on the listing, and again with the")
@@ -119,7 +162,7 @@ def snapshot(settings: dict) -> None:
     out = ROOT / settings.get("paths", {}).get("recon", "recon")
     out.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
-        ctx, page = browser.launch(pw, settings, ROOT)
+        ctx, page = launch_browser(pw, settings)
         browser.open_buyleads(page, settings)
         page.wait_for_timeout(8000)  # let the lead list render
         save_snapshot(page, out, "auto")
@@ -222,7 +265,7 @@ def recheck() -> None:
     if errors:
         print("config/rules.yaml has problems:\n  - " + "\n  - ".join(errors))
         return
-    settings = load_yaml("settings.yaml")
+    settings = load_settings()
     store = Store(ROOT / settings.get("paths", {}).get("db", "data/leads.db"))
     rows = store.leads_seen_since(datetime.now().date().isoformat())
     if not rows:
@@ -264,7 +307,7 @@ class SettingsFile:
             log.error("settings.yaml NOT reloaded, old settings stay active: %s", str(e).splitlines()[0])
             return
         self.settings.clear()
-        self.settings.update(new)
+        self.settings.update(account_settings(new, ACCOUNT))
         log.info("Settings reloaded from settings.yaml (dry_run=%s).", new.get("dry_run", True))
 
 
@@ -282,7 +325,7 @@ def keep_sold_out_data(lead_id: str, data: dict | None, steps: dict, folder: Pat
     """Save IndiaMART's raw data of a lead that was gone when clicked, to compare later
     with bought leads (does any field show in advance that it is nearly used up?)."""
     try:
-        folder = folder or ROOT / "recon"
+        folder = folder or RECON_DIR
         folder.mkdir(parents=True, exist_ok=True)
         out = {"lead_id": lead_id, "saved_at": datetime.now().isoformat(timespec="seconds"),
                "timing": timing_line(lead_id, steps), "data": data}
@@ -343,7 +386,7 @@ def unread_lead(page, lead_id: str) -> None:
         text = "(page not readable)"
     log.warning("New lead %s on the page but not read: %s", lead_id, text)
     try:
-        out = ROOT / "recon" / f"unread_{datetime.now():%Y%m%d_%H%M%S}_{lead_id}.html"
+        out = RECON_DIR / f"unread_{datetime.now():%Y%m%d_%H%M%S}_{lead_id}.html"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(page.content(), encoding="utf-8")
     except Exception:
@@ -361,7 +404,7 @@ def drop_stale_waiting(waiting: dict, on_screen: set[str], now: float | None = N
 
 
 def buy_matches(page, store: Store, matches: list, cap: int, dry_run: bool, retry: dict, waiting: dict,
-                feed, steps_by_id: dict) -> tuple[bool, float]:
+                feed, steps_by_id: dict, claims: Claims | None = None) -> tuple[bool, float]:
     """Buy every matched lead of this check, one right after the other (brand-new first,
     then strongest). Stops early only when credits run out (returns stop_bot=True) or a
     click fails (the page may be odd); leads not tried then wait for the next check.
@@ -385,6 +428,12 @@ def buy_matches(page, store: Store, matches: list, cap: int, dry_run: bool, retr
             log.info("Daily cap %d reached; not buying '%s'", cap, lead.title)
             store.record_capture(lead, "skipped_cap", f"daily limit {cap} reached", tier)
             continue
+        if claims is not None:
+            mine, other = claims.claim(lead)
+            if not mine:
+                log.info("Skip '%s': account %s took it", lead.title, other)
+                store.record_capture(lead, "skipped_other_account", f"bought by account {other}", tier)
+                continue
         if dry_run:
             store.record_capture(lead, "dry_run", "would buy", tier)
             log.info("DRY-RUN would buy (%s): %s", tier, lead.title)
@@ -400,6 +449,8 @@ def buy_matches(page, store: Store, matches: list, cap: int, dry_run: bool, retr
                 retry.pop(lead.lead_id, None)
                 store.record_capture(lead, "not_clicked", f"{detail} ({tries} tries)", tier)
                 log.warning('Gave up on "%s" after %d tries: %s. No credit was spent.', lead.title, tries, detail)
+                if claims is not None:
+                    claims.release(lead)  # the other account may still get it
                 guard.alert("could not click Contact Buyer Now; see recon/click_failed_*.png")
             else:
                 log.warning('Could not click "Contact Buyer Now" for %s (%s); will try again '
@@ -412,6 +463,11 @@ def buy_matches(page, store: Store, matches: list, cap: int, dry_run: bool, retr
             return False, spent
         retry.pop(lead.lead_id, None)
         store.record_capture(lead, status, detail, tier)
+        if claims is not None:
+            if status == "no_credit":
+                claims.release(lead)  # nothing was bought: the other account may buy it
+            else:
+                claims.done(lead, status)
         if status == "sold_out":
             keep_sold_out_data(lead.lead_id, feed.json_by_id.get(lead.lead_id), steps)
         log.info("Capture result %s: %s (%s)", status.upper(), lead.title, detail)
@@ -451,7 +507,7 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
     log.info(mode_message(mode_now, force_dry_run, cap))
 
     with sync_playwright() as pw:
-        ctx, page = browser.launch(pw, settings, ROOT)
+        ctx, page = launch_browser(pw, settings)
         feed = LeadFeed(page)  # collects IndiaMART's lead JSON from every page load
         first_pass = True
         checks = new_total = soft = hard = zero_streak = error_streak = 0
@@ -582,7 +638,7 @@ def run(settings: dict, rules_file: RulesFile, force_dry_run: bool, minutes: flo
 
                     try:
                         stop_bot, spent = buy_matches(page, store, matches, cap, dry_run, retry, waiting,
-                                                      feed, steps_by_id)
+                                                      feed, steps_by_id, claims_for(dry_run))
                         buy_secs += spent
                         if stop_bot:
                             return
@@ -732,7 +788,7 @@ def buy_one(settings: dict) -> None:
 
     with sync_playwright() as pw:
         try:
-            ctx, page = browser.launch(pw, settings, ROOT)
+            ctx, page = launch_browser(pw, settings)
         except Exception as e:
             print("\nCould not open Chrome with the bot's profile. If the bot is running, stop it first "
                   "(only one program can use the profile).\n" + str(e).splitlines()[0])
@@ -800,6 +856,14 @@ def buy_one(settings: dict) -> None:
                 pass
 
 
+def set_console_title(title: str) -> None:
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleTitleW(title)
+    except Exception:
+        pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--recon", action="store_true", help="save page snapshots to map selectors")
@@ -810,10 +874,23 @@ def main() -> None:
     ap.add_argument("--any-time", action="store_true", help="ignore active_hours (testing)")
     ap.add_argument("--buy-one", action="store_true",
                     help="list leads on screen, pick one, type BUY to really buy it (saves every step)")
+    ap.add_argument("--account", default="main",
+                    help="run another IndiaMART account on this PC (own Chrome login, e.g. acc2)")
     args = ap.parse_args()
 
-    settings = load_yaml("settings.yaml")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,30}", args.account):
+        ap.error("--account: use letters, digits, - or _ only (for example acc2)")
+    global ACCOUNT, RECON_DIR
+    ACCOUNT = args.account
+    settings = load_settings()
+    RECON_DIR = ROOT / settings.get("paths", {}).get("recon", "recon")
+    capture_mod.SHOT_DIR = RECON_DIR
+    set_console_title(f"IndiaMART bot: {ACCOUNT}")
     setup_logging(settings)
+    if ACCOUNT != "main":
+        log.info("Account %s: Chrome profile %s, database %s", ACCOUNT,
+                 settings["browser"]["profile_dir"], settings["paths"]["db"])
+    claims_for(False).clean_old()
     if args.recon:
         recon(settings)
         return

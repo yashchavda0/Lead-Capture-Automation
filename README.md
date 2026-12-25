@@ -299,13 +299,37 @@ bot runs takes effect within about 15 s and the log says `Now LIVE` or
 | `data/leads.db` | SQLite: seen leads, decisions with reasons, purchases |
 | `logs/bot_YYYYMMDD.log` | daily log |
 
+## Two IndiaMART accounts on one PC
+
+Both accounts use the same `config\rules.yaml` and `config\settings.yaml`, and
+never buy the same lead. Each account runs in its own copy of the bot with its
+own Chrome window and login (one Chrome profile can hold only one IndiaMART login).
+
+1. Log the second account in once (pick any short name, e.g. `acc2`):
+   `python main.py --account acc2 --recon`
+2. Start both, each in its own PowerShell window (`conda activate mybot_nlu` first):
+   - `python main.py`                 (the first account, as before)
+   - `python main.py --account acc2`
+3. When a lead matches, the first copy to claim it buys it. The other logs
+   `Skip '<title>': account main took it` and moves on. The same buyer under a
+   new lead id (same title and city) is also left to the account that took it.
+   If a copy cannot click a lead, or has no credits left, it gives the lead back
+   and the other account may buy it.
+
+The second account's login, database, logs and snapshots are in
+`accounts\acc2\`. The daily limit counts per account. Claims are files in
+`data\claims\` (test mode: `data\claims_test\`), kept 7 days. In the settings
+page, pick the account above the numbers to see its leads; beeps from every
+account are shown at the top with the account name.
+
 ## Moving to the production PC
 
-Copy the folder **without** `chrome_profile\`, `data\`, `logs\` and `recon\`,
-run `.\setup.ps1`, then `python main.py --recon` once to log in there.
+Copy the folder **without** `chrome_profile\`, `accounts\`, `data\`, `logs\` and `recon\`,
+run `.\setup.ps1`, then `python main.py --recon` once to log in there
+(and `python main.py --account acc2 --recon` for the second account).
 
 ## Risk
 
 IndiaMART's terms discourage automation. Use one PC and the same internet
-connection every day, never run two copies at once, and watch the log for
+connection every day, never run the same account twice, and watch the log for
 logouts or captchas. If they appear, widen `refresh_seconds`.

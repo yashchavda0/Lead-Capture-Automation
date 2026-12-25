@@ -233,3 +233,39 @@ def test_waiting_lead_dropped_when_gone_or_old():
     waiting = {"1": 1000.0, "2": 1000.0, "3": 100.0}
     main.drop_stale_waiting(waiting, on_screen={"2", "3"}, now=1100.0)
     assert waiting == {"2": 1000.0}  # 1 left the screen, 3 waited over 10 min
+
+
+def test_lead_taken_by_other_account_is_not_bought(tmp_path, monkeypatch):
+    from bot.claims import Claims
+    main, store, matches, calls = _two(tmp_path, monkeypatch, [("captured", "ok"), ("captured", "ok")])
+    Claims(tmp_path / "claims", "acc2").claim(matches[1][1])  # acc2 already took 502
+    main.buy_matches(None, store, matches, 9, False, {}, {}, _Feed(), {}, Claims(tmp_path / "claims", "main"))
+    assert calls == ["501"]
+    assert store.db.execute("SELECT status FROM captured_leads WHERE lead_id='502'").fetchone()[0] \
+        == "skipped_other_account"
+
+
+def test_given_up_lead_is_released_for_other_account(tmp_path, monkeypatch):
+    from bot.claims import Claims
+    main, store, matches, calls = _two(tmp_path, monkeypatch, [("not_clicked", "x")] * 3)
+    mine = Claims(tmp_path / "claims", "main")
+    retry = {}
+    for _ in range(3):
+        main.buy_matches(None, store, [matches[1]], 9, False, retry, {}, _Feed(), {}, mine)
+    assert Claims(tmp_path / "claims", "acc2").claim(matches[1][1]) == (True, "")
+
+
+def test_account_paths_and_reload_keep_them(tmp_path, monkeypatch):
+    import main
+    s = main.account_settings({"browser": {"profile_dir": "chrome_profile"}, "paths": {"db": "data/leads.db"}}, "acc2")
+    assert s["browser"]["profile_dir"] == "accounts/acc2/chrome_profile"
+    assert s["paths"]["db"] == "accounts/acc2/leads.db" and s["paths"]["logs"] == "accounts/acc2/logs"
+    assert main.account_settings({"paths": {"db": "data/leads.db"}}, "main")["paths"]["db"] == "data/leads.db"
+    monkeypatch.setattr(main, "ACCOUNT", "acc2")
+    f = tmp_path / "settings.yaml"
+    f.write_text("dry_run: true\npaths: {db: data/leads.db}\n", encoding="utf-8")
+    live = {}
+    sf = main.SettingsFile(f, live)
+    sf.mtime = 0
+    sf.reload_if_changed()
+    assert live["paths"]["db"] == "accounts/acc2/leads.db"

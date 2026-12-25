@@ -70,9 +70,27 @@ def none_if_blank(x):
     return None if x is None else (int(x) if float(x).is_integer() else float(x))
 
 
-def db_path() -> Path:
+# Extra IndiaMART accounts run with `python main.py --account NAME` keep their data here.
+ACCOUNTS_DIR = Path(os.environ.get("IMBOT_ACCOUNTS_DIR", ROOT / "accounts"))  # tests point this elsewhere
+
+
+def account_names() -> list[str]:
+    """'main' (the original folders) plus every account under accounts/."""
+    extra = sorted(d.name for d in ACCOUNTS_DIR.iterdir() if d.is_dir()) if ACCOUNTS_DIR.is_dir() else []
+    return ["main", *extra]
+
+
+def account_path(kind: str, account: str | None = None) -> Path:
+    """kind 'db' or 'logs' for an account (default: the one picked on the page)."""
+    account = account or st.session_state.get("account") or "main"
+    if account != "main":
+        return ACCOUNTS_DIR / account / ("leads.db" if kind == "db" else "logs")
     s = config_io.load_yaml(SETTINGS_PATH)
-    return ROOT / s.get("paths", {}).get("db", "data/leads.db")
+    return ROOT / s.get("paths", {}).get(kind, "data/leads.db" if kind == "db" else "logs")
+
+
+def db_path() -> Path:
+    return account_path("db")
 
 
 OUTCOME_LABELS = {
@@ -84,6 +102,7 @@ OUTCOME_LABELS = {
     "not_clicked": "Not bought: could not click",
     "skipped_cap": "Not bought: daily limit reached",
     "skipped_duplicate": "Not bought: same lead tried earlier",
+    "skipped_other_account": "Not bought: other account took it",
     "sold_out_before_seen": "Sold out before the bot saw it",
 }
 
@@ -153,9 +172,8 @@ st.title("IndiaMART lead bot")
 st.caption("Changes are saved to the config folder. A running bot picks them up within about 15 seconds.")
 
 
-def alerts_path() -> Path:
-    s = config_io.load_yaml(SETTINGS_PATH)
-    return ROOT / s.get("paths", {}).get("logs", "logs") / alerts.FILE_NAME
+def alerts_path(account: str = "main") -> Path:
+    return account_path("logs", account) / alerts.FILE_NAME
 
 
 # What each beep asks of you. Chrome problems: 3 high beeps. Others: 2 low beeps.
@@ -166,31 +184,40 @@ ALERT_TITLES = {
 }
 
 
-def _dismiss(ids) -> None:
-    alerts.remove(alerts_path(), ids=set(ids))
+def _dismiss(items) -> None:
+    """items: (account, alert id) pairs."""
+    for account in {acc for acc, _ in items}:
+        alerts.remove(alerts_path(account), ids={i for acc, i in items if acc == account})
 
 
 @st.fragment(run_every="10s")
 def alert_list() -> None:
     """Why the bot beeped. Dismiss an alert once it is dealt with; the details stay in the log."""
-    items = alerts.load(alerts_path())
+    names = account_names()
+    items = [(acc, a) for acc in names for a in alerts.load(alerts_path(acc))]
     if not items:
         return
-    for a in items:
+    for acc, a in items:
         title, show = ALERT_TITLES.get(a.get("kind"), ALERT_TITLES["chrome"])
+        if len(names) > 1:
+            title = f"Account {acc}: {title}"
         when = str(a.get("last", ""))[11:16]
         times = f", {a['count']} times" if int(a.get("count", 1)) > 1 else ""
         with st.container(horizontal=True, vertical_alignment="center"):
             show(f"{a.get('msg', '')}  \nLast beep {when}{times}. Details in the bot log.",
                  title=title, width="stretch")
-            st.button("Dismiss", key=f"dismiss_{a['id']}", icon=":material/close:",
-                      on_click=_dismiss, args=([a["id"]],))
+            st.button("Dismiss", key=f"dismiss_{acc}_{a['id']}", icon=":material/close:",
+                      on_click=_dismiss, args=([(acc, a["id"])],))
     if len(items) > 1:
         st.button("Dismiss all", key="dismiss_all", icon=":material/clear_all:",
-                  on_click=_dismiss, args=([a["id"] for a in items],))
+                  on_click=_dismiss, args=([(acc, a["id"]) for acc, a in items],))
 
 
 alert_list()
+
+if len(account_names()) > 1:
+    st.segmented_control("Account", account_names(), key="account", default="main", required=True,
+                         help="Whose leads to show. Rules and bot settings are shared by all accounts.")
 
 
 @st.fragment(run_every="30s")

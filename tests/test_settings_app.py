@@ -27,6 +27,7 @@ def app(tmp_path, monkeypatch):
     settings["paths"]["logs"] = str(tmp_path / "logs")  # never show the real bot's alerts
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("IMBOT_ACCOUNTS_DIR", str(tmp_path / "accounts"))  # never the real accounts
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
@@ -106,6 +107,7 @@ def test_leads_tab_shows_bought_and_rejected_details(tmp_path, monkeypatch):
     settings["paths"]["db"] = str(db)
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("IMBOT_ACCOUNTS_DIR", str(tmp_path / "accounts"))  # never the real accounts
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
@@ -184,6 +186,7 @@ def test_not_bought_reason_shows_in_leads_tab(tmp_path, monkeypatch):
     settings["paths"]["db"] = str(db)
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("IMBOT_ACCOUNTS_DIR", str(tmp_path / "accounts"))  # never the real accounts
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
@@ -254,7 +257,7 @@ def test_beep_alerts_show_and_dismiss(app):
         "restart to use it" in w.value for w in at.warning)
     assert any("login page" in e.value for e in at.error)
     first = alerts.load(path)[0]["id"]
-    at.button(key=f"dismiss_{first}").click().run()
+    at.button(key=f"dismiss_main_{first}").click().run()
     assert [a["kind"] for a in alerts.load(path)] == ["chrome"]
     assert not at.warning
 
@@ -274,6 +277,7 @@ def test_refresh_button_shows_a_lead_seen_after_the_page_opened(tmp_path, monkey
     settings["paths"]["db"] = str(db)
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("IMBOT_ACCOUNTS_DIR", str(tmp_path / "accounts"))  # never the real accounts
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
     at.run()
     page = lambda: " ".join(str(e.proto) for e in at.main)  # noqa: E731
@@ -307,6 +311,7 @@ def test_sold_out_before_seen_shows_in_leads_tab(tmp_path, monkeypatch):
     settings["paths"]["db"] = str(db)
     (cfg / "settings.yaml").write_text(config_io.render_settings(settings), encoding="utf-8")
     monkeypatch.setenv("IMBOT_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("IMBOT_ACCOUNTS_DIR", str(tmp_path / "accounts"))  # never the real accounts
     at = AppTest.from_file(str(ROOT / "settings_app.py"), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
@@ -329,3 +334,21 @@ def test_category_check_box_and_engagement_levels(app):
     assert rules["product"]["category_include"] == ["nitrile"]
     assert rules["product"]["category_exclude"] == ["surgical"]
     assert rules["flexible"]["calls_full"] == 40
+
+
+def test_second_account_picker_and_its_alerts(app):
+    from bot import alerts
+    at, cfg = app
+    acc = Path(cfg).parent / "accounts" / "acc2"
+    (acc / "logs").mkdir(parents=True)
+    at.run()
+    picker = by_label(at.segmented_control, "Account")
+    assert picker.value == "main"
+    alerts.add(acc / "logs" / alerts.FILE_NAME, "chrome", "login page for acc2")
+    at.run()
+    assert any("login page for acc2" in e.value for e in at.error)
+    a = alerts.load(acc / "logs" / alerts.FILE_NAME)[0]
+    at.button(key=f"dismiss_acc2_{a['id']}").click().run()
+    assert alerts.load(acc / "logs" / alerts.FILE_NAME) == []
+    by_label(at.segmented_control, "Account").set_value("acc2").run()
+    assert not at.exception, at.exception
