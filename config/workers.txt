@@ -1,0 +1,6 @@
+# Bots (workers) that "Start IndiaMART bot" opens, one IndiaMART account per line.
+# main = the first account (chrome_profile\). Any other name runs: python main.py --account NAME
+# Its Chrome login, logs and database live in accounts\NAME.
+# Put # in front of a line to stop starting that bot.
+main
+acc2

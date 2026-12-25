@@ -5,3 +5,5 @@ recon/
 __pycache__/
 .pytest_cache/
 docs/accounts/
+config/python_path.txt
+accounts/

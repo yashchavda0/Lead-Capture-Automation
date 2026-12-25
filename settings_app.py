@@ -110,7 +110,7 @@ OUTCOME_LABELS = {
 READ_AT: dict[str, datetime] = {}  # day -> when load_day last read the database
 
 
-@st.cache_data(ttl="30s")
+@st.cache_data(ttl="20s")  # shorter than the 30 s auto-refresh, so each refresh reads new leads
 def load_day(db: str, day: str) -> list[dict]:
     """Leads first seen on `day` (YYYY-MM-DD), newest first, read-only.
 
@@ -712,61 +712,65 @@ with leads_tab:
                                     default="All", required=True)
         # Runs before the page is drawn again, so the status row on top is fresh too.
         st.button("Refresh", icon=":material/refresh:", on_click=load_day.clear,
-                  help="Read the newest leads the bot has seen. Without it the list updates every 30 s "
-                       "when you use the page.")
-    rows = load_day(str(db_path()), day.isoformat())
-    if read_at := READ_AT.get(day.isoformat()):
-        st.caption(f"Leads as of {read_at:%H:%M:%S}")
-    current, _ = R.load(RULES_PATH)
-    current = current or R.normalize({})
-    fields = set(Lead.__dataclass_fields__)
-    shown = []
-    for r in rows:
-        lead = Lead(**{k: v for k, v in r.items() if k in fields})
-        now = R.evaluate(lead, current)
-        res = outcome(r, now)
-        # A sold-out card counts as matched only if it would have been bought (it then has a buy row).
-        sold_reject = bool(r.get("sold_out_on_arrival")) and not r["buy_status"]
-        keep = (show == "All"
-                or (show == "Bought or tried" and r["buy_status"])
-                or (show == "Matched" and res not in ("Rejected", "Held for slow day") and not sold_reject)
-                or (show == "Held" and res == "Held for slow day")
-                or (show == "Rejected" and (res == "Rejected" or sold_reject)))
-        if keep:
-            shown.append((r, lead, now, res))
+                  help="Read the newest leads now. Today's list also updates by itself every 30 s.")
+    # Today's list reads the newest leads by itself every 30 s; your filter and page stay as they are.
+    @st.fragment(run_every="30s" if day == date.today() else None)
+    def lead_list() -> None:
+        rows = load_day(str(db_path()), day.isoformat())
+        if read_at := READ_AT.get(day.isoformat()):
+            st.caption(f"Leads as of {read_at:%H:%M:%S}")
+        current, _ = R.load(RULES_PATH)
+        current = current or R.normalize({})
+        fields = set(Lead.__dataclass_fields__)
+        shown = []
+        for r in rows:
+            lead = Lead(**{k: v for k, v in r.items() if k in fields})
+            now = R.evaluate(lead, current)
+            res = outcome(r, now)
+            # A sold-out card counts as matched only if it would have been bought (it then has a buy row).
+            sold_reject = bool(r.get("sold_out_on_arrival")) and not r["buy_status"]
+            keep = (show == "All"
+                    or (show == "Bought or tried" and r["buy_status"])
+                    or (show == "Matched" and res not in ("Rejected", "Held for slow day") and not sold_reject)
+                    or (show == "Held" and res == "Held for slow day")
+                    or (show == "Rejected" and (res == "Rejected" or sold_reject)))
+            if keep:
+                shown.append((r, lead, now, res))
 
-    if not shown:
-        st.info("No leads to show for this day and filter.", icon=":material/info:")
-    else:
-        counts = {}
-        for *_, res in shown:
-            counts[res] = counts.get(res, 0) + 1
-        st.caption(" · ".join(f"{k}: {v}" for k, v in counts.items()))
+        if not shown:
+            st.info("No leads to show for this day and filter.", icon=":material/info:")
+        else:
+            counts = {}
+            for *_, res in shown:
+                counts[res] = counts.get(res, 0) + 1
+            st.caption(" · ".join(f"{k}: {v}" for k, v in counts.items()))
 
-        PAGE_SIZE = 50
-        pages = (len(shown) - 1) // PAGE_SIZE + 1
-        page_no = 1
-        if pages > 1:
-            page_no = st.number_input(f"Page (of {pages}, {PAGE_SIZE} leads each)", 1, pages, 1, step=1)
+            PAGE_SIZE = 50
+            pages = (len(shown) - 1) // PAGE_SIZE + 1
+            page_no = 1
+            if pages > 1:
+                page_no = st.number_input(f"Page (of {pages}, {PAGE_SIZE} leads each)", 1, pages, 1, step=1)
 
-        widths = [0.6, 1.4, 0.9, 3, 1.6, 1, 0.9, 0.6, 3, 0.8]
-        with st.container(border=True):
-            head = st.columns(widths, vertical_alignment="center")
-            for col, name in zip(head, ["Seen", "What happened", "Current rules", "Lead", "Place",
-                                        "Order value", "Quantity", "GST", "Reason / buy result", ""]):
-                col.markdown(f"**{name}**")
-            for r, lead, now, res in shown[(page_no - 1) * PAGE_SIZE: page_no * PAGE_SIZE]:
-                reason = r["buy_detail"] if r["buy_status"] else "; ".join(r["bot_reasons"] or now.reasons)
-                cells = st.columns(widths, vertical_alignment="center")
-                cells[0].text(datetime.fromisoformat(r["first_seen"]).strftime("%H:%M"))
-                cells[1].markdown(f"**{res}**" if res != "Rejected" else res)
-                cells[2].text(f"{TIER_NAMES[now.tier]} ({now.strength:g})")
-                cells[3].text(lead.title or "")
-                cells[4].text(", ".join(x for x in (lead.city, lead.state) if x))
-                cells[5].text(f"₹{lead.order_value:,.0f}" if lead.order_value is not None else "")
-                cells[6].text(f"{lead.quantity:g} {lead.unit or ''}".strip() if lead.quantity is not None else "")
-                cells[7].text(yes_no(lead.gst))
-                cells[8].text(reason)
-                if cells[9].button("View", key=f"view_{lead.lead_id}", icon=":material/visibility:",
-                                   help="Show everything the bot read and decided for this lead"):
-                    show_lead(r, lead, now)
+            widths = [0.6, 1.4, 0.9, 3, 1.6, 1, 0.9, 0.6, 3, 0.8]
+            with st.container(border=True):
+                head = st.columns(widths, vertical_alignment="center")
+                for col, name in zip(head, ["Seen", "What happened", "Current rules", "Lead", "Place",
+                                            "Order value", "Quantity", "GST", "Reason / buy result", ""]):
+                    col.markdown(f"**{name}**")
+                for r, lead, now, res in shown[(page_no - 1) * PAGE_SIZE: page_no * PAGE_SIZE]:
+                    reason = r["buy_detail"] if r["buy_status"] else "; ".join(r["bot_reasons"] or now.reasons)
+                    cells = st.columns(widths, vertical_alignment="center")
+                    cells[0].text(datetime.fromisoformat(r["first_seen"]).strftime("%H:%M"))
+                    cells[1].markdown(f"**{res}**" if res != "Rejected" else res)
+                    cells[2].text(f"{TIER_NAMES[now.tier]} ({now.strength:g})")
+                    cells[3].text(lead.title or "")
+                    cells[4].text(", ".join(x for x in (lead.city, lead.state) if x))
+                    cells[5].text(f"₹{lead.order_value:,.0f}" if lead.order_value is not None else "")
+                    cells[6].text(f"{lead.quantity:g} {lead.unit or ''}".strip() if lead.quantity is not None else "")
+                    cells[7].text(yes_no(lead.gst))
+                    cells[8].text(reason)
+                    if cells[9].button("View", key=f"view_{lead.lead_id}", icon=":material/visibility:",
+                                       help="Show everything the bot read and decided for this lead"):
+                        show_lead(r, lead, now)
+
+    lead_list()

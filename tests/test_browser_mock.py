@@ -14,6 +14,8 @@ from bot.capture import capture  # noqa: E402
 from bot.parser import LeadFeed, scan_cards  # noqa: E402
 
 FIXTURE = ROOT / "tests" / "fixtures" / "buylead_recent_20.html"
+# Same page in IndiaMART's new "BLbp" card design (second account, 2026-12-25).
+FIXTURE_BP = ROOT / "tests" / "fixtures" / "buylead_recent_bp_20.html"
 
 MOCK = """
 <html><body><div id="list">
@@ -478,3 +480,24 @@ def test_soft_refresh_ready_soon_after_list_is_drawn(page):
     assert B.soft_refresh(page) is True
     took = _t.time() - t0
     assert took < 0.8, took  # drawn after 0.2 s; checked every 0.1 s (was 0.7 s), sold-out card is fine
+
+
+def test_new_card_design_is_read(page):
+    page.set_content(FIXTURE_BP.read_text(encoding="utf-8"), wait_until="domcontentloaded")
+    leads = LeadFeed().scan(page)
+    assert len(leads) == 20 and len({ld.lead_id for ld in leads}) == 20
+    first = leads[0]
+    assert first.lead_id == "156783352459"
+    assert first.title == "Nitrile Surgical Hand Gloves 100pcs"
+    assert (first.city, first.state) == ("Udupi", "Karnataka")
+    assert first.quantity == 4 and first.unit.lower() == "box" and first.order_value == 1000
+    assert all(ld.from_json for ld in leads)
+    assert first.mobile_verified is True
+    assert all(ld.title and "ago" not in ld.title for ld in leads)
+
+
+def test_new_design_data_read_from_html_when_page_variable_is_gone(page):
+    page.set_content(FIXTURE_BP.read_text(encoding="utf-8"), wait_until="domcontentloaded")
+    page.evaluate("delete window.__BL_DATA__")
+    leads = LeadFeed().scan(page)
+    assert all(ld.from_json for ld in leads)

@@ -2,6 +2,10 @@
 
 Status: agreed in principle on 2026-12-22. To be built just before the production PC setup.
 
+Update 2026-12-25: a simpler desktop shortcut is built (`Start IndiaMART bot.bat`, `tools/`,
+shortcut made by `setup.ps1`). It opens the bot and the settings page in two windows and
+skips any that already run. The Start / Stop buttons in the settings page are still parked.
+
 ## Context
 Today the user needs two PowerShell windows:
 - `conda activate mybot_nlu` then `python main.py` for the bot

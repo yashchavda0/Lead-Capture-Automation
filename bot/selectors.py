@@ -21,6 +21,14 @@ BUYLEAD_URL_DEFAULT = "https://seller.indiamart.com/bltxn/?pref=recent"
 # The button inside carries data-lead-id = IndiaMART offer id (ETO_OFR_ID).
 CARD_SELECTOR = "[id^='BLCard'], .BuyLdC_cont"
 
+# Parts of a card. Old design (main account, 2026-12-21) and new "BLbp" design
+# (seen on a second account 2026-12-25: title on its own line, buyer panel on the right).
+# Old title: <span class="SLC_f18 SLC_fwb ...">; new: <span class="BLbp_title">.
+# Not "strong.SLC_f18": that is the Contact Buyer Now label.
+TITLE_SELECTOR = "span.BLbp_title, span.SLC_f18"
+# City and state links. Old: inside .BuyLdC_time_loc; new: inside the .BLbp_hdrLeft header.
+LOCATION_SELECTOR = ".BuyLdC_time_loc strong.BuyLdC_tltpw, .BLbp_hdrLeft strong.BuyLdC_tltpw"
+
 # Button on each card that purchases the lead (regex, case-insensitive).
 CONTACT_BUTTON_RE = r"contact\s*buyer\s*now"
 # A card that already says this when the bot reads it was bought by other sellers first.

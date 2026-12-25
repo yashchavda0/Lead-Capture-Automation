@@ -27,7 +27,7 @@ log = logging.getLogger("bot.parser")
 # Runs in the page. Marks each card/button with data-imbot-* so capture.py can
 # click the right one, and returns structured fields per card.
 SCAN_JS = r"""
-([cardSel, btnPattern, soldPattern]) => {
+([cardSel, btnPattern, soldPattern, titleSel, locSel]) => {
   const re = new RegExp(btnPattern, 'i');
   const soldRe = new RegExp(soldPattern, 'i');
   const txt = el => (el ? (el.innerText || el.textContent || '').trim() : '');
@@ -67,10 +67,10 @@ SCAN_JS = r"""
       rows.push([txt(label), value, li.className || '']);
     });
     const tips = [...card.querySelectorAll('.tooltip_vfr')].map(txt).filter(Boolean);
-    const loc = [...card.querySelectorAll('.BuyLdC_time_loc strong.BuyLdC_tltpw')]
+    const loc = [...card.querySelectorAll(locSel)]
       .map(s => (s.firstChild && s.firstChild.textContent || '').trim()).filter(Boolean);
     const crumbs = [...card.querySelectorAll('#breadcrum_pmcat_div span[title]')].map(s => s.getAttribute('title'));
-    const title = card.querySelector('span.SLC_f18');
+    const title = card.querySelector(titleSel);
     return {
       idx,
       lead_id: leadId,
@@ -193,11 +193,16 @@ def parse_member_months(s: str) -> float | None:
     return n * 12.0 if u == "year" else (float(n) if u == "month" else n / 30)
 
 
+# Card lines that are never the lead title (used only when no title element is found).
+_NOT_TITLE_RE = re.compile(
+    r"^(?:\d+\s*\w+\s*ago|[·•|,>]|view similar|shortlist|hide|not relevant)$", re.I)
+
+
 def parse_card(raw: dict) -> Lead:
     """raw = one item from SCAN_JS."""
     text = raw.get("text", "")
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    title = raw.get("title") or (lines[0] if lines else "")
+    title = raw.get("title") or next((ln for ln in lines if not _NOT_TITLE_RE.search(ln)), "")
 
     fields, buyer = {}, {}
     for label, value, _cls in raw.get("rows", []):
@@ -209,7 +214,7 @@ def parse_card(raw: dict) -> Lead:
 
     loc = [x.strip(" ,") for x in raw.get("location", [])]
     category = " > ".join(raw.get("category", []))
-    member = re.search(r"member since\s*([^\n]+)", text, re.I)
+    member = re.search(r"member (?:since|for)\s*([^\n]+)", text, re.I)
     tips = " ".join(raw.get("tips", [])).lower()
 
     lead = Lead(
@@ -339,7 +344,15 @@ class LeadFeed:
             self.add(page.evaluate(READ_JSON_JS))
         except Exception:
             pass
-        raw = page.evaluate(SCAN_JS, [S.CARD_SELECTOR, S.CONTACT_BUTTON_RE, S.SOLD_OUT_CARD_RE])
+        raw = page.evaluate(SCAN_JS, [S.CARD_SELECTOR, S.CONTACT_BUTTON_RE, S.SOLD_OUT_CARD_RE,
+                                      S.TITLE_SELECTOR, S.LOCATION_SELECTOR])
+        if any(r.get("lead_id") and r["lead_id"] not in self.json_by_id for r in raw):
+            # Data not caught yet (page reached by an in-page jump, or the page dropped
+            # window.__BL_DATA__): read it from the page's HTML once.
+            try:
+                self.add_from_text(page.content())
+            except Exception:
+                pass
         leads = []
         for r in raw:
             lead = parse_card(r)

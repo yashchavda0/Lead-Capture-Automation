@@ -13,6 +13,52 @@ cd "path\to\IndiaMark Automation"
 conda activate mybot_nlu
 ```
 
+## Daily use: one double-click
+
+Double-click **Start IndiaMART bot** on the desktop (made by `setup.ps1`; the
+same file is `Start IndiaMART bot.bat` in this folder). It starts the whole
+system, the same as these commands in three windows:
+
+```powershell
+conda activate mybot_nlu
+streamlit run settings_app.py          # UI: settings page
+python main.py                         # worker 1: account "main"
+python main.py --account acc2          # worker 2: account "acc2"
+```
+
+- The bots (workers) are listed in `config\workers.txt`, one account per line
+  (`main`, `acc2`). Add a line for another account, or put `#` in front of a
+  line to stop starting it.
+- One window opens for each bot (**IndiaMART bot main**, **IndiaMART bot acc2**,
+  each with its own Chrome) and one for the **IndiaMART settings page**.
+  Leave them open.
+- The settings page opens in the browser at http://localhost:8501.
+- Test or live mode comes from the settings page (Bot settings), as before.
+- Double-clicking again is safe: anything that already runs is not started
+  a second time.
+- **To stop a bot:** click its window and press **Ctrl+C**, then `Y` if asked
+  "Terminate batch job". Closing the settings window stops only the settings page.
+
+## Move to another PC (one time setup)
+
+Works with plain Python (no conda, no venv) or with conda.
+
+1. Copy this folder to the other PC. `.\tools\make_package.ps1` makes a zip on
+   the desktop without Chrome logins, logs, snapshots and the lead database,
+   and set to test mode. Copying the whole folder also works.
+2. On that PC, double-click **`Setup (one time).bat`** in the folder. It:
+   - finds Python (the first one that has the bot's packages; installs
+     `requirements.txt` only if they are missing) and saves it in
+     `config\python_path.txt`
+   - checks Google Chrome
+   - puts the **Start IndiaMART bot** shortcut on the desktop
+   - for each bot in `config\workers.txt`: skips it if its Chrome profile
+     already exists on that PC (already logged in); otherwise asks to log in
+     once (Chrome opens: OTP, wait for the BuyLead list, press Enter, then `q`).
+3. From then on the user only double-clicks **Start IndiaMART bot**.
+
+Running setup again is safe. (`setup.ps1` is the older conda-only setup.)
+
 ## First run: log in and check the page (recon)
 
 ```powershell
